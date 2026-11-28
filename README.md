@@ -14,7 +14,7 @@
 
 ## 1 Extensions
 
-位于 `extensions/`，TypeScript 编写。每个文件默认导出 `(pi: ExtensionAPI) => void`，通过 `pi.registerTool` / `pi.registerCommand` 注入新能力。
+扩展使用 TypeScript 编写，每个文件默认导出 `(pi: ExtensionAPI) => void`，通过 `pi.registerTool` / `pi.registerCommand` 注入新能力。除 `extensions/` 下自动加载的扩展外，`apps/pi-kong/` 中的扩展作为本地 Pi 包加载，安装方法见[包说明](apps/pi-kong/README.md)。
 
 ### 1.1 图像生成
 
@@ -37,6 +37,7 @@
 
 - **`skill-manager/`** — `/skills`、`/exts` 管理技能和扩展，追加 `local` 设置项目覆盖；项目优先于全局，扩展开关重载后生效。详见 [使用说明](extensions/skill-manager/README.md)。
 
+- **`auto-model/`** — 在 `Ctrl+L` 选择 `jev/auto-model`，由 Jev 按问题难度分流；支持全局与项目配置。详见 [使用说明](extensions/auto-model/README.md)。
 - **`quota.ts`** — 注册 `/quota` 命令，调用系统 `ai-quota` 查询各 AI 服务额度。
 - **`rtk.ts`** — RTK（Rust Token Killer）代理层，自动将 bash 命令重写为 `rtk` 等价形式以节省 token。改写逻辑全部位于 Rust 注册表 `src/discover/registry.rs`，本扩展只是薄壳。
 - **`orca-agent-status.ts`** — Orca 管理器集成，监听 `before_agent_start` / `tool_call` / `message_end` 等 pi 事件并 POST 到 Orca hook 端点（`/hook/pi` 或 `/hook/omp`）上报 Agent 运行状态。
