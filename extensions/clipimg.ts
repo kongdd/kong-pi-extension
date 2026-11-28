@@ -15,6 +15,7 @@ import {
   Container,
   getCapabilities,
   getCellDimensions,
+  getNativeClipboard,
   Image,
   resetCapabilitiesCache,
   Text,
@@ -137,8 +138,15 @@ export default function clipboard_image(pi: ExtensionAPI) {
   let pending: Shot[] = [];
 
   pi.registerShortcut(process.platform === "darwin" ? "ctrl+v" : "alt+v", {
-    description: "Attach the clipboard image",
-    handler: (ctx) => void handleCommand("", ctx),
+    description: "Paste clipboard text or attach an image",
+    handler: async (ctx) => {
+      const clipboard = getNativeClipboard();
+      // Finder 的文本表示可能带 Shell 引号，优先读取原始文件路径。
+      const paths = await clipboard?.getFilePaths?.().catch(() => undefined);
+      const text = paths?.length ? paths.join("\n") : await clipboard?.getText().catch(() => undefined);
+      if (text) ctx.ui.pasteToEditor(text);
+      else await handleCommand("", ctx);
+    },
   });
 
   pi.registerMessageRenderer(WIDGET_ID, (message, { outputPad }, theme) => {
@@ -252,7 +260,7 @@ async function captureClipboard(): Promise<Shot> {
 
   mkdirSync(DIR, { recursive: true });
   const path = join(DIR, `${randomUUID()}.png`);
-  const command = remote ? "ssh" : process.platform === "win32" ? "clipboard_image.exe" : "clipboard_image";
+  const command = remote ? "ssh" : process.platform === "win32" ? "clipboard-image.exe" : "clipboard-image";
   const args = remote
     ? [
       "-o", "BatchMode=yes",
