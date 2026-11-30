@@ -1,6 +1,7 @@
 cache
 bin
-# npm
+npm
+git
 sessions
 session-backups
 
