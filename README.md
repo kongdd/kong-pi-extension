@@ -37,6 +37,7 @@
 
 - **`skill-manager/`** — `/skills`、`/exts` 管理技能和扩展，追加 `local` 设置项目覆盖；项目优先于全局，扩展开关重载后生效。详见 [使用说明](extensions/skill-manager/README.md)。
 
+- **`auto-pilot/`** — `/auto-pilot <目标>` 让 Jev 决定续改、审查、停止或请求人工决策；提交需显式启用并确认。见[使用说明](extensions/auto-pilot/README.md)。
 - **`auto-model/`** — 在 `Ctrl+L` 选择 `jev/auto-model`，由 Jev 按问题难度分流；支持全局与项目配置。详见 [使用说明](extensions/auto-model/README.md)。
 - **`quota.ts`** — 注册 `/quota` 命令，调用系统 `ai-quota` 查询各 AI 服务额度。
 - **`watch-ci.ts`** — 默认开启：Pi 每轮结束后自动监看新推送的提交（限 GitHub `origin` 同名分支，需登录 `gh`）。每个工作流失败时立即报告，不因新推送停止监看旧提交。仍在出错提交上时，唤醒 Pi 定位、修复并反馈，不自动提交或推送。`/watch-ci` 立即监看当前提交，也可在查询出错后重试；`/watch-ci off` 停止本次会话的监看。
