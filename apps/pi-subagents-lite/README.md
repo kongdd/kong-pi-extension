@@ -6,6 +6,10 @@ The default `user` scope includes built-in and user agents. `both` also includes
 
 Omit `tools` in agent frontmatter to inherit Pi defaults. Use `tools: []` to disable tools, or specify tool names as a list or comma-separated string. Invalid values fail dispatch for that agent only.
 
+Set `maxTurns` in role frontmatter to a positive integer (default 24; built-in scout 8, reviewer/orchestrator 16, implement 32). One turn is one model response plus its tool calls. A final answer on the last turn is completed; a worker needing another turn returns `partial` with its latest findings. When a chain stops, unstarted steps are marked `skipped`; the same applies to work canceled before launch. `aborted` means an already started worker was interrupted. This is a turn limit, not a token or wall-time limit.
+
+To continue a completed or partial **child**, pass `{ "resume": "<resumeId>", "task": "Verify the proposed change", "background": true }` to `subagent`. Foreground results include the ID; for background work inspect the job or subtask with `subagent_status`. The job ID is not a resume ID. Each continuation starts from the saved Pi transcript (including tool results), retains the original role, working directory and model, and receives a fresh turn budget. It does not automatically restart a stopped chain. Checkpoints are immutable and local to the parent session: old IDs can be reused until cleared, evicted, or the session ends. At most 128 checkpoints / 16 MiB total are retained; results report `resumeUnavailable: "too_large"` for oversized transcripts and `"expired"` after checkpoint eviction, rather than offering a stale ID. A frozen result page referencing an evicted checkpoint must be restarted at offset zero. Worker session files live in private temporary directories and are removed on normal exit.
+
 Set per-agent models in `~/.pi/agent/subagents.json` (or `$PI_CODING_AGENT_DIR/subagents.json`):
 
 ```json

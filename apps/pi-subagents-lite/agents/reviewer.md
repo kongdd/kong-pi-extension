@@ -1,5 +1,6 @@
 ---
 name: reviewer
+maxTurns: 16
 description: Read-only code review with bash for running tests. Reports issues by severity, never edits code.
 tools: read, grep, find, ls, bash
 ---

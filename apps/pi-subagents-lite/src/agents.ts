@@ -14,6 +14,7 @@ export interface AgentConfig {
 	description: string;
 	tools?: string[] | null; // undefined: inherit; []: disable; null: invalid configuration
 	model?: string;
+	maxTurns: number;
 	systemPrompt: string;
 	source: "builtin" | "user" | "project";
 	filePath: string;
@@ -37,6 +38,7 @@ type AgentFrontmatter = {
 	description?: unknown;
 	tools?: unknown;
 	model?: unknown;
+	maxTurns?: unknown;
 };
 
 /**
@@ -93,6 +95,7 @@ function loadAgentsFromDir(dir: string, source: AgentConfig["source"]): AgentCon
 			name: frontmatter.name,
 			description: frontmatter.description,
 			tools: parseToolList(frontmatter.tools),
+			maxTurns: frontmatter.maxTurns === undefined ? 24 : typeof frontmatter.maxTurns === "number" ? frontmatter.maxTurns : NaN,
 			model: typeof frontmatter.model === "string" ? frontmatter.model : undefined,
 			systemPrompt: body,
 			source,

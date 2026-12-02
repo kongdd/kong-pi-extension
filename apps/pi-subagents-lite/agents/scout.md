@@ -1,5 +1,6 @@
 ---
 name: scout
+maxTurns: 8
 description: Fast read-only recon. Returns compressed context for handoff to implement/review. Cheap model, no writes.
 tools: read, grep, find, ls
 ---

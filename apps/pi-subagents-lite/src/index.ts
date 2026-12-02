@@ -17,6 +17,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
 import type { Message } from "@earendil-works/pi-ai";
 import {
@@ -29,7 +30,6 @@ import {
 	getMarkdownTheme,
 	type JsonAgentSessionEvent,
 	truncateHead,
-	withFileMutationQueue,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -153,7 +153,8 @@ interface UsageStats {
 	turns: number;
 }
 
-type ChildStatus = "pending" | "running" | "completed" | "failed" | "aborted";
+type ChildStatus = "pending" | "running" | "completed" | "partial" | "failed" | "aborted" | "skipped";
+type JobStatus = Exclude<ChildStatus, "pending" | "skipped">;
 
 interface SingleResult {
 	agent: string;
@@ -169,6 +170,8 @@ interface SingleResult {
 	errorMessage?: string;
 	terminationSignal?: NodeJS.Signals;
 	step?: number;
+	resumeId?: string;
+	resumeUnavailable?: "expired" | "too_large";
 }
 
 interface SubagentDetails {
@@ -189,7 +192,7 @@ function getFinalOutput(messages: Message[]): string {
 }
 
 function isFailedResult(result: SingleResult): boolean {
-	return result.status === "failed" || result.status === "aborted";
+	return result.status === "failed" || result.status === "aborted" || result.status === "skipped";
 }
 
 function getFailureEvidence(result: SingleResult): string {
@@ -220,6 +223,7 @@ function getFailureSummary(result: SingleResult): string {
 }
 
 function getResultOutput(result: SingleResult): string {
+	if (result.status === "partial") return `[partial] ${result.errorMessage}.\n${getFinalOutput(result.messages) || lastAction(result.messages)}`;
 	return isFailedResult(result) ? getFailureEvidence(result) : getFinalOutput(result.messages) || "(no output)";
 }
 
@@ -291,16 +295,6 @@ async function mapWithConcurrencyLimit<TIn, TOut>(
 	return results;
 }
 
-async function writePromptToTempFile(agentName: string, prompt: string): Promise<{ dir: string; filePath: string }> {
-	const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
-	const safeName = agentName.replace(/[^\w.-]+/g, "_");
-	const filePath = path.join(tmpDir, `prompt-${safeName}.md`);
-	await withFileMutationQueue(filePath, async () => {
-		await fs.promises.writeFile(filePath, prompt, { encoding: "utf-8", mode: 0o600 });
-	});
-	return { dir: tmpDir, filePath };
-}
-
 function getPiInvocation(args: string[]): { command: string; args: string[] } {
 	const currentScript = process.argv[1];
 	// Bun-compiled binaries report their embedded entry as argv[1]: "/$bunfs/root/..." on
@@ -323,7 +317,11 @@ function getPiInvocation(args: string[]): { command: string; args: string[] } {
 
 type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
 
+type Checkpoint = { bytes: Buffer; agent: AgentConfig; cwd: string; model?: string; thinkingLevel?: ThinkingLevel };
+
 interface DispatchDefaults {
+	previous?: Checkpoint;
+	save: (checkpoint: Checkpoint) => string | undefined;
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
 }
@@ -354,7 +352,7 @@ function createUnstartedResult(
 	agent: string,
 	task: string,
 	step: number | undefined,
-	status: "aborted" | "failed",
+	status: "pending" | "skipped" | "failed",
 	errorMessage?: string,
 ): SingleResult {
 	return {
@@ -382,7 +380,7 @@ async function runSingleAgentUnrestricted(
 	makeDetails: (results: SingleResult[]) => SubagentDetails,
 ): Promise<SingleResult> {
 	if (signal?.aborted) {
-		return createUnstartedResult(agentName, task, step, "aborted", "Subagent was aborted before starting");
+		return createUnstartedResult(agentName, task, step, "skipped", "Canceled before starting");
 	}
 
 	const effectiveCwd = resolvedAgent.cwd;
@@ -398,7 +396,10 @@ async function runSingleAgentUnrestricted(
 		);
 	}
 
-	const args: string[] = ["--mode", "json", "-p", "--no-session"];
+	if (!Number.isSafeInteger(agent.maxTurns) || agent.maxTurns < 1) {
+		return createUnstartedResult(agentName, task, step, "failed", `Invalid maxTurns in ${agent.filePath}: expected a positive integer.`);
+	}
+	const args: string[] = ["--mode", "json", "-p"];
 	const inheritsDispatchConfig = !agent.model;
 	const model = agent.model ?? dispatchDefaults.model;
 	if (model) args.push("--model", model);
@@ -413,8 +414,9 @@ async function runSingleAgentUnrestricted(
 		else args.push("--no-tools");
 	}
 
-	let tmpPromptDir: string | null = null;
-	let tmpPromptPath: string | null = null;
+	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
+	const sessionFile = path.join(dir, "session.jsonl");
+	const marker = path.join(dir, "limit-hit");
 	const currentResult: SingleResult = {
 		agent: agentName,
 		agentSource: agent.source,
@@ -436,16 +438,17 @@ async function runSingleAgentUnrestricted(
 	};
 
 	try {
+		if (dispatchDefaults.previous) await fs.promises.writeFile(sessionFile, dispatchDefaults.previous.bytes, { mode: 0o600 });
+		args.push("--session", sessionFile, "--session-dir", dir, "-e", fileURLToPath(new URL("./turn-limit.ts", import.meta.url)));
 		if (agent.systemPrompt.trim()) {
-			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
-			tmpPromptDir = tmp.dir;
-			tmpPromptPath = tmp.filePath;
-			args.push("--append-system-prompt", tmpPromptPath);
+			const promptFile = path.join(dir, "prompt.md");
+			await fs.promises.writeFile(promptFile, agent.systemPrompt, { mode: 0o600 });
+			args.push("--append-system-prompt", promptFile);
 		}
 
 		if (signal?.aborted) {
-			currentResult.status = "aborted";
-			currentResult.errorMessage = "Subagent was aborted before starting";
+			currentResult.status = "skipped";
+			currentResult.errorMessage = "Canceled before starting";
 			return currentResult;
 		}
 
@@ -552,6 +555,7 @@ async function runSingleAgentUnrestricted(
 
 			try {
 				proc = spawn(invocation.command, invocation.args, {
+					env: { ...process.env, PI_LITE_MAX_TURNS: String(agent.maxTurns), PI_LITE_LIMIT_MARKER: marker },
 					cwd: effectiveCwd,
 					shell: false,
 					detached: process.platform !== "win32",
@@ -625,6 +629,9 @@ async function runSingleAgentUnrestricted(
 		} else if (outcome.signal) {
 			currentResult.status = "failed";
 			currentResult.errorMessage ||= `Subagent terminated by signal ${outcome.signal}`;
+		} else if (fs.existsSync(marker)) {
+			currentResult.status = "partial";
+			currentResult.errorMessage = `maxTurns (${agent.maxTurns}) reached; task unfinished`;
 		} else if (outcome.code !== 0) {
 			currentResult.status = "failed";
 			currentResult.errorMessage ||= `Subagent exited with code ${outcome.code}`;
@@ -638,22 +645,18 @@ async function runSingleAgentUnrestricted(
 		} else {
 			currentResult.status = "completed";
 		}
+		if ((currentResult.status === "partial" || currentResult.status === "completed") && fs.existsSync(sessionFile)) {
+			if (fs.statSync(sessionFile).size > HISTORY_BUDGET) currentResult.resumeUnavailable = "too_large";
+			else {
+				currentResult.resumeId = dispatchDefaults.save({
+					bytes: await fs.promises.readFile(sessionFile), agent, cwd: effectiveCwd, model, thinkingLevel: dispatchDefaults.thinkingLevel,
+				});
+				if (!currentResult.resumeId) currentResult.resumeUnavailable = "expired";
+			}
+		}
 		return currentResult;
 	} finally {
-		if (tmpPromptPath) {
-			try {
-				fs.unlinkSync(tmpPromptPath);
-			} catch {
-				/* ignore */
-			}
-		}
-		if (tmpPromptDir) {
-			try {
-				fs.rmdirSync(tmpPromptDir);
-			} catch {
-				/* ignore */
-			}
-		}
+		await fs.promises.rm(dir, { recursive: true, force: true });
 	}
 }
 
@@ -676,6 +679,7 @@ const AgentScopeSchema = Type.Enum(["user", "project", "both"], {
 });
 
 const SubagentParams = Type.Object({
+	resume: Type.Optional(Type.String({ description: "Continue a saved child with resumeId + task; same role and working directory." })),
 	background: Type.Optional(Type.Boolean({ description: "Return immediately and query progress with subagent_status." })),
 	agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
 	task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
@@ -721,7 +725,7 @@ export default function (pi: ExtensionAPI) {
 		}
 		if (signal?.aborted) {
 			if (acquired) release();
-			return createUnstartedResult(args[2], args[3], args[4], "aborted", "Subagent was aborted before starting");
+			return createUnstartedResult(args[2], args[3], args[4], "skipped", "Canceled before starting");
 		}
 		try {
 			return await runSingleAgentUnrestricted(...args);
@@ -731,12 +735,33 @@ export default function (pi: ExtensionAPI) {
 	};
 
 	let sessionGeneration = 0;
+	const checkpoints = new Map<string, Checkpoint>();
+	const saveCheckpoint = (checkpoint: Checkpoint) => {
+		let bytes = checkpoint.bytes.length;
+		for (const old of checkpoints.values()) bytes += old.bytes.length;
+		for (const [id, old] of checkpoints) {
+			if (bytes <= HISTORY_BUDGET && checkpoints.size < 128) break;
+			checkpoints.delete(id);
+			bytes -= old.bytes.length;
+		}
+		const id = randomUUID();
+		checkpoints.set(id, checkpoint);
+		return id;
+	};
+	const refreshResume = (result: SingleResult) => {
+		if (result.resumeId && !checkpoints.has(result.resumeId)) {
+			delete result.resumeId;
+			result.resumeUnavailable = "expired";
+		}
+	};
+	const resumeInfo = (result?: SingleResult) => result?.resumeId ? { resumeId: result.resumeId } :
+		result?.resumeUnavailable ? { resumeUnavailable: result.resumeUnavailable } : {};
 	const tasksView = createTasksView(pi);
-	type Snapshot = { bytes: Buffer; start: number; jobId?: string; taskIndex?: number };
+	type Snapshot = { bytes: Buffer; start: number; jobId?: string; taskIndex?: number; resumeIds: string[] };
 	const snapshots = new Map<string, Snapshot>();
 	const jobs = new Map<string, {
 		controller: AbortController;
-		status: "running" | "completed" | "failed" | "aborted";
+		status: JobStatus;
 		details: SubagentDetails;
 		output?: string;
 		completion?: Promise<void>;
@@ -745,6 +770,9 @@ export default function (pi: ExtensionAPI) {
 	const history = new Map<string, number>();
 	let historyBytes = 0;
 	const clearJob = (id: string) => {
+		for (const child of jobs.get(id)?.details.results ?? []) {
+			if (child.resumeId) checkpoints.delete(child.resumeId);
+		}
 		historyBytes -= history.get(id) ?? 0;
 		history.delete(id);
 		jobs.delete(id);
@@ -772,6 +800,7 @@ export default function (pi: ExtensionAPI) {
 	};
 	const concise = (text: string) => short(text, 240);
 	const conclusion = (job: { status: string; details: SubagentDetails; output?: string }) => {
+		if (job.status === "partial") return concise(getResultOutput(job.details.results.find((r) => r.status === "partial")!));
 		const failed = job.details.results.find((result) => result.status === "failed") ?? job.details.results.find(isFailedResult);
 		if (failed) return concise(getFailureSummary(failed));
 		if (job.status === "failed" || job.status === "aborted") return concise(job.output || job.status);
@@ -793,6 +822,7 @@ export default function (pi: ExtensionAPI) {
 		notificationTimer = undefined;
 		notifications.length = 0;
 		sessionGeneration++;
+		checkpoints.clear();
 		snapshots.clear();
 		history.clear();
 		historyBytes = 0;
@@ -861,14 +891,17 @@ export default function (pi: ExtensionAPI) {
 			};
 			if (params.snapshot) {
 				const entry = snapshots.get(params.snapshot);
-				if (!entry) return statusText("Unknown or expired snapshot. Restart with offset: 0.");
+				if (!entry || entry.resumeIds.some((id) => !checkpoints.has(id))) {
+					snapshots.delete(params.snapshot);
+					return statusText("Unknown or expired snapshot. Restart with offset: 0.");
+				}
 				if ((params.id !== undefined && params.id !== entry.jobId) ||
 					(params.taskIndex !== undefined && params.taskIndex !== entry.taskIndex)) {
 					return statusText("Snapshot does not match the requested job or subtask.");
 				}
 				return pageSnapshot(entry, params.offset!, params.snapshot);
 			}
-			const respond = (details: unknown, summary: unknown = details) => {
+			const respond = (details: unknown, summary: unknown = details, children: SingleResult[] = []) => {
 				if (params.offset === undefined) {
 					return statusText(JSON.stringify(summary), summary);
 				}
@@ -878,7 +911,7 @@ export default function (pi: ExtensionAPI) {
 				}
 				const bytes = Buffer.from(json, "utf8");
 				const snapshot = randomUUID();
-				const entry = { bytes, start: 0, jobId: params.id, taskIndex: params.taskIndex };
+				const entry = { bytes, start: 0, jobId: params.id, taskIndex: params.taskIndex, resumeIds: children.flatMap((r) => r.resumeId ? [r.resumeId] : []) };
 				if (bytes.length > 4096) {
 					let total = bytes.length;
 					for (const cached of snapshots.values()) total += cached.bytes.length;
@@ -914,13 +947,15 @@ export default function (pi: ExtensionAPI) {
 					return statusText("Invalid subtask index.");
 				}
 				const result = job.details.results[params.taskIndex];
-				return respond(result, { agent: concise(result.agent), status: result.status, conclusion: concise(isFailedResult(result) ? getFailureSummary(result) : getFinalOutput(result.messages) || (result.status === "completed" ? "(no output)" : "In progress")) });
+				refreshResume(result);
+				return respond(result, { agent: concise(result.agent), status: result.status, ...resumeInfo(result), conclusion: concise(isFailedResult(result) ? getFailureSummary(result) : result.status === "partial" ? getResultOutput(result) : getFinalOutput(result.messages) || (result.status === "completed" ? "(no output)" : "In progress")) }, [result]);
 			}
+			job.details.results.forEach(refreshResume);
 			const details = { id: params.id, status: job.status, cancelRequested: job.controller.signal.aborted, output: job.output, ...job.details };
 			const children = job.details.results.length > 1
-				? job.details.results.map((child) => ({ agent: short(child.agent, 40), task: short(child.task, 80), status: child.status, action: lastAction(child.messages) }))
+				? job.details.results.map((child) => ({ agent: short(child.agent, 40), task: short(child.task, 80), status: child.status, action: lastAction(child.messages), ...resumeInfo(child) }))
 				: undefined;
-			return respond(details, { id: params.id, status: job.status, cancelRequested: job.controller.signal.aborted, conclusion: conclusion(job), ...(children && { children }) });
+			return respond(details, { id: params.id, status: job.status, cancelRequested: job.controller.signal.aborted, conclusion: conclusion(job), ...(children ? { children } : resumeInfo(job.details.results[0])) }, job.details.results);
 		},
 	});
 
@@ -944,10 +979,22 @@ export default function (pi: ExtensionAPI) {
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const generation = sessionGeneration;
+			const previous = params.resume ? checkpoints.get(params.resume) : undefined;
+			if (params.resume !== undefined) {
+				const invalidResume = (text: string): AgentToolResult<SubagentDetails> => ({
+					content: [{ type: "text", text }], details: { mode: "single", results: [], isError: true },
+				});
+				if (!previous) return invalidResume("Unknown or expired resume ID.");
+				if (typeof params.task !== "string" || !params.task.trim() || params.agent !== undefined || params.agentScope !== undefined || params.cwd !== undefined || params.chain !== undefined || params.tasks !== undefined) {
+					return invalidResume("Resume requires a task and cannot change agent, scope, cwd, or dispatch mode.");
+				}
+				params = { ...params, agent: previous.agent.name, agentScope: previous.agent.source === "project" ? "project" : "user" };
+			}
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const dispatchDefaults: DispatchDefaults = {
-				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-				thinkingLevel: ctx.thinkingLevel,
+				previous, save: (checkpoint) => generation === sessionGeneration ? saveCheckpoint(checkpoint) : undefined,
+				model: previous?.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
+				thinkingLevel: previous ? previous.thinkingLevel : ctx.thinkingLevel,
 			};
 			const discovery = discoverAgents(ctx.cwd, agentScope);
 			const agents = discovery.agents;
@@ -990,7 +1037,8 @@ export default function (pi: ExtensionAPI) {
 			const resolvedTasks = (params.tasks ?? []).map((task) =>
 				resolveAgent(ctx.cwd, agentScope, task.agent, task.cwd),
 			);
-			const resolvedSingle = params.agent ? resolveAgent(ctx.cwd, agentScope, params.agent, params.cwd) : undefined;
+			const resolvedSingle = previous ? { agent: previous.agent, cwd: previous.cwd, available: [] } :
+				params.agent ? resolveAgent(ctx.cwd, agentScope, params.agent, params.cwd) : undefined;
 
 			if ((agentScope === "project" || agentScope === "both") && confirmProjectAgents) {
 				let selectedAgents: ResolvedAgent[] = [];
@@ -1076,9 +1124,13 @@ export default function (pi: ExtensionAPI) {
 						);
 						results.push(result);
 
-						const isError = isFailedResult(result);
-						if (isError) {
+						if (isFailedResult(result) || result.status === "partial") {
 							const errorMsg = getResultOutput(result);
+							const details = makeDetails("chain")(results);
+							for (let j = i + 1; j < params.chain.length; j++) {
+								const next = params.chain[j];
+								results.push(createUnstartedResult(next.agent, next.task, j + 1, "skipped", "Chain stopped before this step"));
+							}
 							return {
 								content: [
 									{
@@ -1086,7 +1138,7 @@ export default function (pi: ExtensionAPI) {
 										text: truncateModelOutput(`Chain stopped at step ${i + 1} (${step.agent}): ${errorMsg}`),
 									},
 								],
-								details: makeDetails("chain")(results),
+								details,
 							};
 						}
 						previousOutput = getFinalOutput(result.messages);
@@ -1159,7 +1211,7 @@ export default function (pi: ExtensionAPI) {
 						return result;
 					});
 
-					const successCount = results.filter((r) => !isFailedResult(r)).length;
+					const successCount = results.filter((r) => r.status === "completed").length;
 					const summaries = results.map((r) => {
 						const output = truncateParallelOutput(getResultOutput(r));
 						const status =
@@ -1190,14 +1242,13 @@ export default function (pi: ExtensionAPI) {
 						onUpdate,
 						makeDetails("single"),
 					);
-					const isError = isFailedResult(result);
-					if (isError) {
+					if (isFailedResult(result) || result.status === "partial") {
 						const errorMsg = getResultOutput(result);
 						return {
 							content: [
 								{
 									type: "text",
-									text: truncateModelOutput(`Agent ${result.stopReason || result.status}: ${errorMsg}`),
+									text: truncateModelOutput(`Agent ${result.status}: ${errorMsg}`),
 								},
 							],
 							details: makeDetails("single")([result]),
@@ -1224,14 +1275,20 @@ export default function (pi: ExtensionAPI) {
 			if (!params.background) {
 				const id = randomUUID();
 				const items = hasChain ? params.chain! : hasTasks ? params.tasks! : [{ agent: params.agent!, task: params.task! }];
-				const children = items.map((item, i) => ({ ...createUnstartedResult(item.agent, item.task, hasChain ? i + 1 : undefined, "aborted"), status: "pending" as ChildStatus }));
+				const children = items.map((item, i) => createUnstartedResult(item.agent, item.task, hasChain ? i + 1 : undefined, "pending"));
 				tasksView.update(id, children);
 				try {
-					return await run(signal, (partial) => {
+					const result = await run(signal, (partial) => {
 						partial.details?.results.forEach((child, i) => { children[i] = child; });
 						if (generation === sessionGeneration) tasksView.update(id, children);
 						onUpdate?.(partial);
 					});
+					result.details.results.forEach(refreshResume);
+					const unavailable = result.details.results.flatMap((r, i) => r.resumeUnavailable ? [`${i}: ${r.resumeUnavailable}`] : []);
+					if (unavailable.length) result.content.push({ type: "text", text: `Resume unavailable by child index: ${unavailable.join(", ")}` });
+					const handles = result.details.results.flatMap((r, i) => r.resumeId ? [`${i}: ${r.resumeId}`] : []);
+					if (handles.length) result.content.push({ type: "text", text: `resumeId by child index: ${handles.join(", ")}` });
+					return result;
 				} finally {
 					tasksView.delete(id);
 				}
@@ -1243,11 +1300,8 @@ export default function (pi: ExtensionAPI) {
 			const items = hasChain ? params.chain! : hasTasks ? params.tasks! : [{ agent: params.agent!, task: params.task! }];
 			const job = {
 				controller: new AbortController(),
-				status: "running" as "running" | "completed" | "failed" | "aborted",
-				details: makeDetails(mode)(items.map((item, i) => ({
-					...createUnstartedResult(item.agent, item.task, hasChain ? i + 1 : undefined, "aborted"),
-					status: "pending" as const,
-				}))),
+				status: "running" as JobStatus,
+				details: makeDetails(mode)(items.map((item, i) => createUnstartedResult(item.agent, item.task, hasChain ? i + 1 : undefined, "pending"))),
 				output: undefined as string | undefined,
 				completion: undefined as Promise<void> | undefined,
 			};
@@ -1260,24 +1314,17 @@ export default function (pi: ExtensionAPI) {
 				} else job.details = partial.details;
 				if (jobs.get(id) === job) tasksView.update(id, job.details.results);
 			}).then((result) => {
-				if (mode === "chain") {
-					for (let i = 0; i < result.details.results.length; i++) job.details.results[i] = result.details.results[i];
-					job.details.isError = result.details.isError;
-					for (const pending of job.details.results.slice(result.details.results.length)) {
-						pending.status = "aborted";
-						pending.errorMessage = "Chain stopped before this step";
-					}
-				} else job.details = result.details;
+				job.details = result.details;
 				job.output = result.content.map((part) => part.type === "text" ? part.text : "").join("\n");
 				job.status = job.controller.signal.aborted || result.details.results.some((item) => item.status === "aborted")
-					? "aborted" : result.details.isError ? "failed" : "completed";
+					? "aborted" : result.details.isError ? "failed" : result.details.results.some((r) => r.status === "partial") ? "partial" : "completed";
 			}).catch((error) => {
 				job.status = job.controller.signal.aborted ? "aborted" : "failed";
 				job.output = String(error);
 				job.details.isError = true;
 				for (const result of job.details.results) {
 					if (result.status === "pending" || result.status === "running") {
-						result.status = job.status;
+						result.status = result.status === "pending" ? "skipped" : job.status;
 						result.errorMessage = job.output;
 					}
 				}
@@ -1338,7 +1385,7 @@ export default function (pi: ExtensionAPI) {
 				if (args.tasks.length > 3) text += `\n  ${theme.fg("muted", `... +${args.tasks.length - 3} more`)}`;
 				return new Text(text, 0, 0);
 			}
-			const agentName = args.agent || "...";
+			const agentName = args.resume ? `resume ${args.resume}` : args.agent || "...";
 			const preview = args.task ? (args.task.length > 60 ? `${args.task.slice(0, 60)}...` : args.task) : "...";
 			let text =
 				theme.fg("toolTitle", theme.bold("subagent ")) +
@@ -1377,6 +1424,8 @@ export default function (pi: ExtensionAPI) {
 				if (child.status === "pending" || child.status === "running") {
 					return theme.fg("warning", "⏳");
 				}
+				if (child.status === "skipped") return theme.fg("muted", "– skipped");
+				if (child.status === "partial") return theme.fg("warning", "◐ partial");
 				if (isFailedResult(child)) return theme.fg("error", "✗");
 				return theme.fg("success", "✓");
 			};
@@ -1473,6 +1522,7 @@ export default function (pi: ExtensionAPI) {
 				);
 				let icon = theme.fg("error", "✗");
 				if (hasActive) icon = theme.fg("warning", "⏳");
+				else if (details.results.some((r) => r.status === "partial")) icon = theme.fg("warning", "◐ partial");
 				else if (successCount === details.results.length) icon = theme.fg("success", "✓");
 
 				if (expanded) {
@@ -1572,6 +1622,7 @@ export default function (pi: ExtensionAPI) {
 				const isRunning = running > 0 || pending > 0;
 				let icon = theme.fg("success", "✓");
 				if (isRunning) icon = theme.fg("warning", "⏳");
+				else if (details.results.some((r) => r.status === "partial")) icon = theme.fg("warning", "◐ partial");
 				else if (failCount > 0) icon = theme.fg("warning", "◐");
 				const status = isRunning
 					? `${successCount + failCount}/${details.results.length} done, ${running} running, ${pending} pending`

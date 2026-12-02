@@ -240,8 +240,8 @@ test("background jobs report progress, results, cancellation and session cleanup
   const chain = await start({ chain: [{ agent: "missing", task: "x" }, { agent: "one", task: "y" }] });
   const failedChain = await wait(chain);
   expect(failedChain.status).toBe("failed");
-  expect(failedChain.results.map((r: any) => r.status)).toEqual(["failed", "aborted"]);
-  expect((await statusTool.execute("status", { id: chain })).details.children.map((child: any) => child.status)).toEqual(["failed", "aborted"]);
+  expect(failedChain.results.map((r: any) => r.status)).toEqual(["failed", "skipped"]);
+  expect((await statusTool.execute("status", { id: chain })).details.children.map((child: any) => child.status)).toEqual(["failed", "skipped"]);
   const aborted = await start({ agent: "one", task: "ABORT" });
   expect((await wait(aborted)).status).toBe("aborted");
   expect((await statusTool.execute("status", { id: aborted })).details.children).toBeUndefined();
@@ -254,7 +254,7 @@ test("background jobs report progress, results, cancellation and session cleanup
   await new Promise((resolve) => setTimeout(resolve, 80));
   expect((await query({ id: queued })).results.filter((r: any) => r.status === "pending")).toHaveLength(1);
   await query({ id: queued, cancel: true });
-  expect((await wait(queued)).results.every((r: any) => r.status === "aborted")).toBe(true);
+  expect((await wait(queued)).results.map((r: any) => r.status)).toEqual(["aborted", "aborted", "aborted", "aborted", "skipped"]);
   const canceled = await start({ agent: "one", task: "WAIT cancel" });
   await query({ id: canceled, cancel: true });
   expect((await wait(canceled)).status).toBe("aborted");
@@ -352,7 +352,7 @@ test("concurrency is shared across jobs and waiting cancellation does not consum
   let waitingStarted = false;
   const waiting = tool.execute("waiting", { agent: "one", task: "WAIT canceled" }, controller.signal, () => { waitingStarted = true; }, ctx);
   controller.abort();
-  expect((await waiting).details.results[0].status).toBe("aborted");
+  expect((await waiting).details.results[0].status).toBe("skipped");
   expect(waitingStarted).toBe(false);
   expect((await foreground).details.isError).toBe(false);
   const after = await tool.execute("after", { agent: "one", task: "after" }, undefined, undefined, ctx);
@@ -476,6 +476,32 @@ test("completed history evicts the oldest, reports it, and preserves running job
   }
   expect((await statusTool.execute("status", { id: first, offset: cursor.nextOffset, snapshot: cursor.snapshot })).content[0].text).toContain("expired");
   for (const id of [active, second]) expect((await statusTool.execute("status", { id })).details.id).toBe(id);
+  await handlers.session_shutdown({});
+});
+
+test("checkpoint eviction and oversize are distinct in summaries and full results", async () => {
+  const run = (task: string, background = false) => tool.execute("checkpoint", { agent: "one", task, background }, undefined, undefined, ctx);
+  const query = (params: object) => statusTool.execute("status", params);
+  const job = await run("CHECKPOINT 9 " + "x".repeat(5000), true);
+  const id = job.content[0].text.split(": ")[1];
+  let live = (await query({ id })).details;
+  for (let i = 0; live.status === "running" && i < 200; i++) {
+    await Bun.sleep(10);
+    live = (await query({ id })).details;
+  }
+  expect(typeof live.resumeId).toBe("string");
+  const page = JSON.parse((await query({ id, offset: 0 })).content[0].text);
+  expect(page.nextOffset).not.toBeNull();
+  const large = await run("CHECKPOINT 17");
+  expect(large.details.results[0].resumeUnavailable).toBe("too_large");
+  expect(large.content.at(-1).text).toContain("too_large");
+  expect((await query({ id })).details.resumeId).toBe(live.resumeId);
+  await run("CHECKPOINT 9");
+  for (const detail of [(await query({ id })).details, (await query({ id, taskIndex: 0 })).details, (await fullStatus({ id })).results[0]]) {
+    expect(detail.resumeUnavailable).toBe("expired");
+    expect(detail).not.toHaveProperty("resumeId");
+  }
+  expect((await query({ offset: page.nextOffset, snapshot: page.snapshot })).content[0].text).toContain("Restart");
   await handlers.session_shutdown({});
 });
 

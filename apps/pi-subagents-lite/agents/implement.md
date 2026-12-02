@@ -1,5 +1,6 @@
 ---
 name: implement
+maxTurns: 32
 description: General-purpose implementer. Full tool set, isolated context. Receives scout findings via {previous} and turns a plan into code changes.
 ---
 

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { writeFileSync, truncateSync } from "node:fs";
 
 const task = process.argv.at(-1).replace(/^Task: /, "");
 if (task.startsWith("TREE ") || task.startsWith("TREE-CLOSED ")) {
@@ -9,6 +10,11 @@ if (task.startsWith("TREE ") || task.startsWith("TREE-CLOSED ")) {
   await new Promise(() => {});
 }
 if (task.startsWith("RAW ")) { process.stdout.write(task.slice(4)); process.exit(0); }
+if (task.startsWith("CHECKPOINT ")) {
+  const file = process.argv[process.argv.indexOf("--session") + 1];
+  writeFileSync(file, "");
+  truncateSync(file, Number(task.split(" ")[1]) * 1024 * 1024);
+}
 if (task === "EMPTY") process.exit(0);
 if (task === "STDERR") process.stderr.write("界".repeat(100000));
 if (task.startsWith("WAIT")) await new Promise((resolve) => setTimeout(resolve, 300));
