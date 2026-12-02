@@ -39,6 +39,7 @@
 
 - **`auto-model/`** — 在 `Ctrl+L` 选择 `jev/auto-model`，由 Jev 按问题难度分流；支持全局与项目配置。详见 [使用说明](extensions/auto-model/README.md)。
 - **`quota.ts`** — 注册 `/quota` 命令，调用系统 `ai-quota` 查询各 AI 服务额度。
+- **`watch-ci.ts`** — 默认开启：Pi 每轮结束后自动监看新推送的提交（限 GitHub `origin` 同名分支，需登录 `gh`）。每个工作流失败时立即报告，不因新推送停止监看旧提交。仍在出错提交上时，唤醒 Pi 定位、修复并反馈，不自动提交或推送。`/watch-ci` 立即监看当前提交，也可在查询出错后重试；`/watch-ci off` 停止本次会话的监看。
 - **`rtk.ts`** — RTK（Rust Token Killer）代理层，自动将 bash 命令重写为 `rtk` 等价形式以节省 token。改写逻辑全部位于 Rust 注册表 `src/discover/registry.rs`，本扩展只是薄壳。
 - **`orca-agent-status.ts`** — Orca 管理器集成，监听 `before_agent_start` / `tool_call` / `message_end` 等 pi 事件并 POST 到 Orca hook 端点（`/hook/pi` 或 `/hook/omp`）上报 Agent 运行状态。
 
