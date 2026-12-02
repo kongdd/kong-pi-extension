@@ -34,6 +34,7 @@ import {
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import { instructionType, openInbox } from "./instructions.ts";
 import { createTasksView, lastAction, short } from "./tasks-view.ts";
 
 const MAX_PARALLEL_TASKS = 8;
@@ -430,6 +431,7 @@ async function runSingleAgentUnrestricted(
 		step,
 	};
 
+	const inbox = openInbox(currentResult, dir);
 	const emitUpdate = () => {
 		onUpdate?.({
 			content: [{ type: "text", text: getFinalOutput(currentResult.messages) || "(running...)" }],
@@ -483,6 +485,10 @@ async function runSingleAgentUnrestricted(
 				if (event.type !== "message_end") return;
 				const eventMessage = event.message;
 				if (typeof eventMessage?.role !== "string") return malformed();
+				if (eventMessage.role === "custom" && eventMessage.customType === instructionType) {
+					inbox.confirm((eventMessage.details as { count?: number })?.count ?? 0);
+					return;
+				}
 				if (
 					eventMessage.role !== "user" &&
 					eventMessage.role !== "assistant" &&
@@ -656,6 +662,7 @@ async function runSingleAgentUnrestricted(
 		}
 		return currentResult;
 	} finally {
+		inbox.close();
 		await fs.promises.rm(dir, { recursive: true, force: true });
 	}
 }

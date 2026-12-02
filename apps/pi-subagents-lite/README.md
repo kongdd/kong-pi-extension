@@ -20,7 +20,15 @@ The central setting overrides the chosen agent's frontmatter model; otherwise it
 
 The interactive orchestrator is instructed to dispatch in the background and remain available. The `subagent` tool itself still waits by default. Set `background: true` for single, parallel, or chain dispatch to return a job ID immediately (project-agent confirmation still happens first). Background dispatch requires a UI-capable session: TUI and RPC support it, while print and JSON modes reject it; use foreground execution there. Completion sends a short conclusion (or failure reason) and requests a follow-up turn; notifications arriving within 100 ms are combined. Jobs are session-local: switching sessions or shutting down cancels running jobs and clears the list, including in RPC mode.
 
-Type `/tasks` to see each subagent’s role, task, state, last action, and elapsed time directly in the UI without calling the model. The view includes active foreground tasks and retained background jobs.
+`/tasks` operates directly in the UI; it does not call the main model.
+
+```text
+/tasks                             List numbered children, status, last action and elapsed time.
+/tasks 2                           Show #2's turns, input/output tokens and cache reads/writes.
+/tasks 2 Keep the API unchanged.   Queue an instruction for #2 only.
+```
+
+Numbers identify individual children, including parallel tasks and chain steps. They are not reused within a session. The list includes active foreground tasks and retained background jobs; usage covers completed model responses in this run. Instructions are delivered in submission order at the next turn boundary, without interrupting or undoing current tools. The UI distinguishes queued, delivered to the worker, and ended before delivery. Instructions do not bypass `maxTurns` or automatically restart a finished task; use `resume` if available. Each run accepts up to 64 notes / 64 KiB.
 
 Use `subagent_status` with `{}` to list jobs, `{ "id": "..." }` to inspect progress and results, or `{ "id": "...", "cancel": true }` to request cancellation. The default list shows up to 10 active jobs (newest dispatch first), then the 5 most recent completions. Use `offset: 0` for the full history. Look up a group by ID for per-child progress; request full results explicitly with `offset: 0`. To page one subtask, pass `{ "id": "...", "taskIndex": 0, "offset": 0 }`, where `taskIndex` is the zero-based position in `results`. Concatenate each response's `chunk`, passing its `snapshot` token and `nextOffset` until null, then parse the concatenated string as JSON. The snapshot freezes the selected status even while jobs change. Only the selected subtask is serialized. Omit `taskIndex` to page the entire job, or omit both `id` and `taskIndex` to page the job list. Offsets are UTF-8 byte positions. Clearing a job expires its job and subtask snapshots; list snapshots are unaffected. Single-page responses are not retained. After the final page, only that page is retained for retry; earlier offsets are no longer available. Snapshots expire on session shutdown. The cache evicts the oldest snapshots to stay within 32 entries and 8 MiB total. Restart an expired snapshot at `offset: 0`. A single snapshot over 8 MiB is rejected; request a narrower scope or a summary.
 
