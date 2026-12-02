@@ -5,7 +5,7 @@ import path from "node:path";
 import register from "../src/index.ts";
 
 // Exercise Pi's actual turn boundary and native session format, without a live model.
-test("turn limits preserve tool results for a same-session continuation", async () => {
+test("turn limits replace the worker once, preserving tool results and queued instructions", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "pi-resume-test-"));
   const env = { dir: process.env.PI_CODING_AGENT_DIR, offline: process.env.PI_OFFLINE, argv: process.argv[1] };
   const requests: any[][] = [];
@@ -14,7 +14,7 @@ test("turn limits preserve tool results for a same-session continuation", async 
     const { messages } = await req.json() as any;
     requests.push(messages);
     if (messages.length && JSON.stringify(messages.at(-1)).includes("wait for correction")) await release.promise;
-    const first = messages.at(-1)?.role === "user" && JSON.stringify(messages.at(-1).content).includes("Collect evidence");
+    const first = JSON.stringify(messages).includes("Keep investigating") || (messages.at(-1)?.role === "user" && JSON.stringify(messages.at(-1).content).includes("Collect evidence"));
     const delta = first ? { content: "Investigated; verification remains.", tool_calls: [{ index: 0, id: "call_read", type: "function", function: { name: "read", arguments: '{"path":"evidence.txt"}' } }] } : { content: "Verified." };
     const chunks = [[{ role: "assistant", ...delta }, null], [{}, first ? "tool_calls" : "stop"]];
     const body = chunks.map(([delta, finish_reason]) => `data: ${JSON.stringify({ id: "fixture", object: "chat.completion.chunk", model: "mock", choices: [{ index: 0, delta, finish_reason }] })}\n\n`).join("");
@@ -36,18 +36,18 @@ test("turn limits preserve tool results for a same-session continuation", async 
     register({ registerTool(t: any) { tools[t.name] = t; }, on(n: string, f: Function) { events[n] = f; }, registerCommand(name: string, c: any) { if (name === "tasks") tasks = c.handler; }, sendMessage() {} } as any);
     const run = (params: object) => tools.subagent.execute("dispatch", params, undefined, undefined, { cwd: root, hasUI: true });
     const first = await run({ agent: "limited", task: "Collect evidence" });
-    expect(first.details.results[0].status).toBe("partial");
-    expect(first.content[0].text).toContain("Investigated");
-    expect(requests).toHaveLength(1);
+    expect(first.details.results[0].status).toBe("completed");
+    expect(first.content[0].text).toContain("Verified");
+    expect(requests).toHaveLength(2);
+    expect(requests[1].some(m => m.role === "tool" && JSON.stringify(m.content).includes("UNIQUE-EVIDENCE-217"))).toBe(true);
     const resume = first.details.results[0].resumeId;
     expect(first.content[1].text).toContain(resume);
     expect((await run({ resume, agent: "limited", task: "conflict" })).details.isError).toBe(true);
     const next = await run({ resume, task: "Now verify" });
     expect(next.details.results[0].status).toBe("completed");
-    expect(requests).toHaveLength(2);
-    expect(requests[1].some(m => m.role === "tool" && JSON.stringify(m.content).includes("UNIQUE-EVIDENCE-217"))).toBe(true);
-    expect(JSON.stringify(requests[1].at(-1))).toContain("Now verify");
-    const start = await run({ background: true, chain: [{ agent: "limited", task: "Collect evidence" }, { agent: "limited", task: "must not start" }] });
+    expect(requests).toHaveLength(3);
+    expect(JSON.stringify(requests[2].at(-1))).toContain("Now verify");
+    const start = await run({ background: true, chain: [{ agent: "limited", task: "Keep investigating" }, { agent: "limited", task: "must not start" }] });
     const id = start.content[0].text.split(": ")[1];
     const status = async (params: object) => (await tools.subagent_status.execute("status", { id, ...params })).details;
     let job = await status({});
@@ -57,7 +57,7 @@ test("turn limits preserve tool results for a same-session continuation", async 
     }
     expect(job.status).toBe("partial");
     expect(job.children.map((c: any) => c.status)).toEqual(["partial", "skipped"]);
-    expect(requests).toHaveLength(3);
+    expect(requests).toHaveLength(5);
     const child = await status({ taskIndex: 0 });
     expect(child.resumeId).toBe(job.children[0].resumeId);
     await status({ clear: true });
@@ -69,8 +69,8 @@ test("turn limits preserve tool results for a same-session continuation", async 
       { agent: "guided", task: "wait for correction A" }, { agent: "limited", task: "wait for correction B" },
     ] });
     const guidedId = guided.content[0].text.split(": ")[1];
-    for (let i = 0; requests.length < 5 && i < 300; i++) await Bun.sleep(20);
-    expect(requests).toHaveLength(5);
+    for (let i = 0; requests.length < 7 && i < 300; i++) await Bun.sleep(20);
+    expect(requests).toHaveLength(7);
     await command("");
     const rows = notices.at(-1)!;
     const a = rows.match(/#(\d+) guided \| wait for correction A/)![1];
@@ -86,13 +86,15 @@ test("turn limits preserve tool results for a same-session continuation", async 
       if (finished.status !== "running") break;
       await Bun.sleep(20);
     }
-    expect(finished.children.map((c: any) => c.status)).toEqual(["completed", "partial"]);
-    expect(requests).toHaveLength(6);
-    const last = JSON.stringify(requests.at(-1));
-    expect(last).toContain("Keep the API unchanged.\\n\\nOnly add regression tests.");
-    expect(last).not.toContain("Must not leak");
+    expect(finished.children.map((c: any) => c.status)).toEqual(["completed", "completed"]);
+    expect(requests).toHaveLength(9);
+    const replies = requests.slice(7).map(messages => JSON.stringify(messages));
+    const guidedA = replies.find(text => text.includes("wait for correction A"))!;
+    expect(guidedA).toContain("Keep the API unchanged.\\n\\nOnly add regression tests.");
+    expect(guidedA).not.toContain("Must not leak");
+    expect(replies.find(text => text.includes("wait for correction B"))).toContain("Must not leak");
     expect(notices.filter(n => n.includes(`#${a}: instruction delivered`))).toHaveLength(2);
-    expect(notices.some(n => n.includes(`#${b}: ended before delivery`))).toBe(true);
+    expect(notices.some(n => n.includes(`#${b}: instruction delivered`))).toBe(true);
     await command(a);
     expect(notices.at(-1)).toContain("Turns: 2 | Tokens: input");
     await command(`${a} Do not restart.`);

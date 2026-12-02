@@ -21,6 +21,7 @@ export function openInbox(child: object, dir: string) {
 		return new Promise((resolve) => receipts.push(resolve));
 	});
 	return {
+		get confirmed() { return confirmed; },
 		confirm(count: number) {
 			if (!Number.isInteger(count) || count > receipts.length) return;
 			while (confirmed < count) receipts[confirmed++](true);

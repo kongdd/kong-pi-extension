@@ -7,11 +7,22 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 export default function (pi: ExtensionAPI) {
 	const limit = Number(process.env.PI_LITE_MAX_TURNS);
 	const marker = process.env.PI_LITE_LIMIT_MARKER;
+	let sent = Number(process.env.PI_LITE_NOTE_OFFSET) || 0;
+	delete process.env.PI_LITE_NOTE_OFFSET;
 	delete process.env.PI_LITE_MAX_TURNS;
 	delete process.env.PI_LITE_LIMIT_MARKER;
 	if (!marker || !Number.isSafeInteger(limit) || limit < 1) return;
 	let turns = 0;
-	let sent = 0;
+	const takeNotes = () => {
+		const notes = readInstructions(dirname(marker), sent);
+		if (!notes.length) return;
+		sent += notes.length;
+		return { customType: instructionType, content: notes.join("\n\n"), details: { count: sent }, display: true };
+	};
+	pi.on("before_agent_start", () => {
+		const message = takeNotes();
+		if (message) return { message };
+	});
 	const stop = (abort: () => void) => {
 		writeFileSync(marker, "", { mode: 0o600 });
 		abort();
@@ -21,12 +32,11 @@ export default function (pi: ExtensionAPI) {
 	pi.on("turn_end", (event, ctx) => {
 		turns++;
 		if (event.outcome !== "completed") return;
-		const notes = readInstructions(dirname(marker), sent);
 		if (turns >= limit) {
-			if (notes.length || event.toolResults.length || event.continue || ctx.hasPendingMessages()) stop(() => ctx.abort());
-		} else if (notes.length) {
-			sent += notes.length;
-			pi.sendMessage({ customType: instructionType, content: notes.join("\n\n"), details: { count: sent }, display: true }, { deliverAs: "steer", triggerTurn: true });
+			if (event.toolResults.length || event.continue || ctx.hasPendingMessages() || readInstructions(dirname(marker), sent).length) stop(() => ctx.abort());
+		} else {
+			const message = takeNotes();
+			if (message) pi.sendMessage(message, { deliverAs: "steer", triggerTurn: true });
 		}
 	});
 }

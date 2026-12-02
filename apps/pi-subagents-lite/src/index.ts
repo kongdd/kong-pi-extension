@@ -454,13 +454,12 @@ async function runSingleAgentUnrestricted(
 			return currentResult;
 		}
 
-		args.push(`Task: ${task}`);
 		emitUpdate();
 		let wasAborted = false;
 		let protocolError: string | undefined;
 		let stderrBytes = 0;
-		const outcome = await new Promise<ProcessOutcome>((resolve, reject) => {
-			const invocation = getPiInvocation(args);
+		const run = (prompt: string) => new Promise<ProcessOutcome>((resolve, reject) => {
+			const invocation = getPiInvocation([...args, prompt]);
 			let settled = false;
 			let closed = false;
 			let failure: unknown;
@@ -561,7 +560,12 @@ async function runSingleAgentUnrestricted(
 
 			try {
 				proc = spawn(invocation.command, invocation.args, {
-					env: { ...process.env, PI_LITE_MAX_TURNS: String(agent.maxTurns), PI_LITE_LIMIT_MARKER: marker },
+					env: {
+						...process.env,
+						PI_LITE_MAX_TURNS: String(agent.maxTurns),
+						PI_LITE_LIMIT_MARKER: marker,
+						PI_LITE_NOTE_OFFSET: String(inbox.confirmed),
+					},
 					cwd: effectiveCwd,
 					shell: false,
 					detached: process.platform !== "win32",
@@ -620,6 +624,17 @@ async function runSingleAgentUnrestricted(
 			}
 		});
 
+		let startTurns = 0;
+		let outcome = await run(`Task: ${task}`);
+		// Wait for close before handing the same session and concurrency slot to a fresh worker.
+		if (!protocolError && !wasAborted && !signal?.aborted && !outcome.signal && !outcome.spawnError &&
+			fs.existsSync(marker) && fs.existsSync(sessionFile)) {
+			fs.unlinkSync(marker);
+			startTurns = currentResult.usage.turns;
+			currentResult.stopReason = undefined;
+			currentResult.errorMessage = undefined;
+			outcome = await run("Continue the original task from the saved results. Do not repeat completed work.");
+		}
 		currentResult.exitCode = outcome.code;
 		currentResult.terminationSignal = outcome.signal ?? undefined;
 
@@ -641,7 +656,7 @@ async function runSingleAgentUnrestricted(
 		} else if (outcome.code !== 0) {
 			currentResult.status = "failed";
 			currentResult.errorMessage ||= `Subagent exited with code ${outcome.code}`;
-		} else if (!currentResult.usage.turns) {
+		} else if (currentResult.usage.turns === startTurns) {
 			currentResult.status = "failed";
 			currentResult.errorMessage = "Subagent exited without an assistant message";
 		} else if (currentResult.stopReason === "aborted") {
