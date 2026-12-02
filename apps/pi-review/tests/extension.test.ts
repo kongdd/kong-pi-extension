@@ -65,19 +65,19 @@ test("submit stages and commits only the files selected by the model", async () 
     const execute = (task: string, submitPaths: string[]) => f.tool.execute("id", { task, submitPaths }, undefined, undefined, ctx);
 
     f.git("add", "file");
-    expect(await f.submit("", cwd)).toBe("");
+    expect(await f.submit("--no-push", cwd)).toBe("");
     expect(f.notices.at(-1)).toContain("暂存区包含当前目录之外的文件");
     f.git("restore", "--staged", "file");
 
     f.git("add", "sub dir/second");
-    const conflict = await execute(await f.submit("fix: first only", cwd), ["sub dir/first"]);
+    const conflict = await execute(await f.submit("--no-push fix: first only", cwd), ["sub dir/first"]);
     expect(conflict.content[0].text).toContain("暂存区含有本主题之外的文件");
     expect(f.git("diff", "--cached", "--name-only")).toBe("sub dir/second");
     f.git("restore", "--staged", "sub dir/second");
 
-    const invalid = await execute(await f.submit("", cwd), ["file"]);
+    const invalid = await execute(await f.submit("--no-push", cwd), ["file"]);
     expect(invalid.details.isError).toBe(true);
-    const task = await f.submit("fix: first only", cwd);
+    const task = await f.submit("--no-push fix: first only", cwd);
     expect(task).toStartWith("submit:");
     expect(f.git("diff", "--cached", "--name-only")).toBe("");
     expect(f.git("rev-parse", "HEAD")).toBe(head);
@@ -90,6 +90,30 @@ test("submit stages and commits only the files selected by the model", async () 
   } finally { f.cleanup(); }
 }, 15_000);
 
+test("submit resolves ambiguous scopes before staging and consumes cancelled requests", async () => {
+  const f = fixture();
+  try {
+    writeFileSync(join(f.cwd, "file"), "changed");
+    writeFileSync(join(f.cwd, "other"), "unrelated");
+    const submitOptions = [{ topic: "新增", paths: ["other"] }, { topic: "修改", paths: ["file"] }];
+    let choice: number | undefined;
+    const ctx = { ...f.ctx, hasUI: true, ui: { ...f.ctx.ui, select: async (_: string, labels: string[]) => {
+      expect(f.git("diff", "--cached", "--name-only")).toBe("");
+      expect(labels).toEqual(["1. 新增（other）", "2. 修改（file）"]);
+      return choice === undefined ? undefined : labels[choice];
+    } }, executeTool: async () => response("REVIEW_VERDICT: PASS") };
+    const run = (task: string) => f.tool.execute("id", { task, submitOptions }, undefined, undefined, ctx);
+    const cancelled = await f.submit("--no-push");
+    expect((await run(cancelled)).content[0].text).toContain("已取消选择");
+    expect((await run(cancelled)).content[0].text).toContain("expired");
+    expect(f.git("rev-list", "--count", "HEAD")).toBe("1");
+
+    choice = 1;
+    expect((await run(await f.submit("--no-push"))).details.status).toBe("pass");
+    expect(f.git("status", "--short")).toBe("?? other");
+  } finally { f.cleanup(); }
+});
+
 test("submit does not stage a directory that replaced a selected file", async () => {
   const f = fixture();
   try {
@@ -97,7 +121,7 @@ test("submit does not stage a directory that replaced a selected file", async ()
     rmSync(path);
     mkdirSync(path);
     writeFileSync(join(path, "unrelated"), "leave untouched");
-    const task = await f.submit("remove file");
+    const task = await f.submit("--no-push remove file");
     const result = await f.tool.execute("id", { task, submitPaths: ["file"] }, undefined, undefined, f.ctx);
     expect(result.content[0].text).toContain("Directories are not file paths");
     expect(f.git("diff", "--cached", "--name-only")).toBe("");
@@ -109,7 +133,7 @@ test("submit reviews the restaged fix, commits once and schedules CI", async () 
   try {
     writeFileSync(join(f.cwd, "file"), "candidate");
     f.git("add", "file");
-    const task = await f.submit("fix: update file");
+    const task = await f.submit("--no-push fix: update file");
     expect(task).toStartWith("submit:");
     const calls: string[] = [];
     const ctx = { ...f.ctx, async executeTool(_name: string, { agent, task }: { agent: string; task: string }) {
@@ -147,7 +171,7 @@ test("submit refuses out-of-scope fixes and stops after three attempts", async (
       writeFileSync(join(f.cwd, "file"), "candidate");
       f.git("add", "file");
       if (outside) writeFileSync(join(f.cwd, "other"), "user's existing changes");
-      const task = await f.submit();
+      const task = await f.submit("--no-push");
       let fixes = 0, reviews = 0;
       const ctx = { ...f.ctx, async executeTool(_name: string, { agent }: { agent: string }) {
         if (agent === "reviewer") {
@@ -174,7 +198,7 @@ test("submit refuses out-of-scope fixes and stops after three attempts", async (
   }
 }, 20_000);
 
-test("submit --push sends only the reviewed branch and pins its CI watch", async () => {
+test("submit pushes the reviewed branch by default and --no-push keeps the commit local", async () => {
   const f = fixture();
   try {
     const origin = join(f.cwd, ".git", "test-origin");
@@ -189,7 +213,11 @@ test("submit --push sends only the reviewed branch and pins its CI watch", async
     f.git("tag", "-am", "should not push", "not-for-push");
     writeFileSync(join(f.cwd, "file"), "candidate");
     f.git("add", "file");
-    const task = await f.submit("--push test: reviewed push");
+    for (const args of ["--no-pus test", "--push --no-push test"]) {
+      expect(await f.submit(args)).toBe("");
+      expect(f.notices.at(-1)).toContain("无效选项");
+    }
+    const task = await f.submit("test: reviewed push");
     const ctx = { ...f.ctx, async executeTool() { return response("REVIEW_VERDICT: PASS"); } };
     const result = await f.tool.execute("id", { task, submitPaths: ["file"] }, undefined, undefined, ctx);
     expect(result.details.isError).toBe(false);
@@ -199,21 +227,32 @@ test("submit --push sends only the reviewed branch and pins its CI watch", async
     expect(f.events).toEqual([
       ["watch-ci:submit", { sha }], ["watch-ci:submit", { sha, repo: "acme/project" }],
     ]);
+
+    writeFileSync(join(f.cwd, "file"), "local only");
+    const local = await f.submit("--no-push test: local only");
+    const kept = await f.tool.execute("id", { task: local, submitPaths: ["file"] }, undefined, undefined, ctx);
+    expect(kept.details.isError).toBe(false);
+    expect(kept.details.commitId).toBe(f.git("rev-parse", "HEAD"));
+    expect(kept.details.commitId).not.toBe(sha);
+    expect(f.git("--git-dir", origin, "show-ref")).toBe(`${sha} ${branch}`);
+    expect(f.events.slice(2)).toEqual([["watch-ci:submit", { sha: kept.details.commitId }]]);
   } finally { f.cleanup(); }
 }, 15_000);
 
 test("submit rejects stale and changed snapshots before scheduling review", async () => {
   const f = fixture();
   try {
-    expect(await f.submit()).toBe("");
+    expect(await f.submit("--no-push")).toBe("");
     expect(f.notices).toHaveLength(1);
     writeFileSync(join(f.cwd, "file"), "candidate");
-    const task = await f.submit();
+    expect(await f.submit()).toBe("");
+    expect(f.notices.at(-1)).toContain("默认推送需要单个 GitHub origin 推送地址");
+    const task = await f.submit("--no-push");
     writeFileSync(join(f.cwd, "file"), "replaced");
     const ctx = { ...f.ctx, executeTool() { throw new Error("Unexpected review"); } };
     const execute = (task: string) => f.tool.execute("id", { task, submitPaths: ["file"] }, undefined, undefined, ctx);
     expect((await execute(task)).content[0].text).toContain("changed after /submit");
-    const expired = await f.submit();
+    const expired = await f.submit("--no-push");
     f.hooks.get("agent_settled")!({}, ctx);
     expect((await execute(expired)).content[0].text).toContain("expired /submit");
     expect(f.git("diff", "--cached", "--name-only")).toBe("");
@@ -245,7 +284,7 @@ test("never commits a PASS payload when the nested call failed", async () => {
     const head = f.git("rev-parse", "HEAD");
     const pass = response("REVIEW_VERDICT: PASS");
     for (const result of [pass.result, { content: [{ type: "text", text: "Unknown tool: subagent" }] }]) {
-      const task = await f.submit();
+      const task = await f.submit("--no-push");
       const ctx = { ...f.ctx, async executeTool() { return { ...pass, result, isError: true }; } };
       const rejected = await f.tool.execute("id", { task, submitPaths: ["file"] }, undefined, undefined, ctx);
       expect(rejected.details.isError).toBe(true);

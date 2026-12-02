@@ -17,8 +17,9 @@ test("Pi RPC submits only the model's selection after a reviewer result with sto
     const followUp = messages.some(({ role }) => role === "tool");
     const prompt = JSON.stringify(messages);
     const task = prompt.match(/submit:[\da-f-]+/)?.[0];
-    if (!followUp && (!task || !prompt.includes("file.txt") || !prompt.includes("other.txt"))) {
-      return new Response("Missing /submit token or candidates", { status: 400 });
+    if (!followUp && (!task || !prompt.includes("file.txt") || !prompt.includes("other.txt")
+      || !prompt.includes("审查通过后自动提交"))) {
+      return new Response("Missing /submit token, candidates, or commit instructions", { status: 400 });
     }
     const delta = followUp ? { content: "Review finished." } : { tool_calls: [{
       index: 0, id: "call_review", type: "function",
@@ -61,7 +62,7 @@ test("Pi RPC submits only the model's selection after a reviewer result with sto
         const event = JSON.parse(line);
         if (event.type === "response" && event.command === "get_commands") {
           expect(event.data.commands.map((command: { name: string }) => command.name)).toContain("submit");
-          send({ type: "prompt", message: "/submit test: reviewed candidate" });
+          send({ type: "prompt", message: "/submit --no-push test: reviewed candidate" });
         } else if (event.type === "tool_execution_end" && event.toolName === "review_workflow") {
           outcome = event;
           break;

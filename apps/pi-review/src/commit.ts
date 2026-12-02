@@ -185,7 +185,11 @@ export function stageFix(snapshot: CommitSnapshot): CommitSnapshot {
 }
 
 export function pushRemote(cwd: string) {
-  return text(cwd, "remote", "get-url", "--push", "--all", "origin");
+  try {
+    return text(cwd, "remote", "get-url", "--push", "--all", "origin");
+  } catch {
+    return undefined;
+  }
 }
 
 export async function pushSubmission(snapshot: CommitSnapshot, sha: string, remote: string, signal?: AbortSignal) {
