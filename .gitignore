@@ -42,3 +42,10 @@ skill-manager
 apps
 *antigravity*
 auto-model
+
+# Track only the standalone subagent package under apps.
+!apps/
+apps/*
+!apps/pi-subagents-lite/
+!apps/pi-subagents-lite/**
+apps/pi-subagents-lite/**/node_modules/

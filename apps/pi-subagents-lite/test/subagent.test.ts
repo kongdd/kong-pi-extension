@@ -1,0 +1,559 @@
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+
+const root = mkdtempSync(path.join(tmpdir(), "pi-subagents-test-"));
+const originalDir = process.env.PI_CODING_AGENT_DIR;
+const originalArgv = process.argv[1];
+process.env.PI_CODING_AGENT_DIR = root;
+process.argv[1] = path.join(import.meta.dir, "fake-pi.js");
+mkdirSync(path.join(root, "agents"));
+writeFileSync(path.join(root, "agents", "one.md"), "---\nname: one\ndescription: first agent\n---\nPrompt\n");
+
+let tool: any;
+let statusTool: any;
+let tasksCommand: any;
+const handlers: Record<string, Function> = {};
+const notifications: any[] = [];
+const pi = {
+  sendMessage(message: any, options: any) { notifications.push({ message, options }); },
+  registerTool(value: any) { if (value.name === "subagent") tool = value; else if (value.name === "subagent_status") statusTool = value; },
+  registerCommand(name: string, command: any) { if (name === "tasks") tasksCommand = command; },
+  on(name: string, handler: Function) { handlers[name] = handler; }
+};
+const ctx = { cwd: root, hasUI: true };
+const fullStatus = async (params: object) => {
+  let offset: number | null = 0;
+  let snapshot: string | undefined;
+  let text = "";
+  do {
+    const response = await statusTool.execute("status", { ...params, offset, snapshot });
+    const page = JSON.parse(response.content[0].text);
+    text += page.chunk;
+    offset = page.nextOffset;
+    snapshot = page.snapshot;
+  } while (offset !== null);
+  return JSON.parse(text);
+};
+
+beforeAll(async () => {
+  const { default: extension } = await import("../src/extension.ts");
+  extension(pi as any);
+});
+
+afterAll(() => {
+  process.argv[1] = originalArgv;
+  if (originalDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+  else process.env.PI_CODING_AGENT_DIR = originalDir;
+  rmSync(root, { recursive: true, force: true });
+});
+
+test("tasks command tracks foreground and background children", async () => {
+  const show = async () => {
+    let text = "";
+    await tasksCommand.handler("", { ui: { notify(value: string) { text = value; } } });
+    return text;
+  };
+  const foreground = tool.execute("fg", { agent: "one", task: "WAIT foreground" }, undefined, undefined, ctx);
+  await tool.execute("bg", { agent: "one", task: "WAIT background", background: true }, undefined, undefined, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  const running = await show();
+  expect(running).toContain("one | WAIT foreground | running");
+  expect(running).toContain("one | WAIT background | running");
+  await foreground;
+  expect(await show()).not.toContain("WAIT foreground");
+  await handlers.session_shutdown({});
+  expect(await show()).toBe("No subagent tasks.");
+});
+
+test("built-in, user and project discovery respect precedence and scope", async () => {
+  const { discoverAgents } = await import("../src/agents.ts");
+  const project = path.join(root, "discovery");
+  const projectDir = path.join(project, ".pi", "agents");
+  mkdirSync(projectDir, { recursive: true });
+  const agent = (description: string) => `---\nname: scout\ndescription: ${description}\nmodel: original/model\n---\nPrompt\n`;
+  const userFile = path.join(root, "agents", "scout.md");
+  const projectFile = path.join(projectDir, "scout.md");
+  try {
+    const find = (scope: "user" | "both" | "project") => discoverAgents(project, scope).agents.find((a) => a.name === "scout");
+    expect(find("user")?.source).toBe("builtin");
+    expect(find("user")?.model).toBeUndefined();
+    expect(find("project")).toBeUndefined();
+    writeFileSync(userFile, agent("user scout"));
+    writeFileSync(projectFile, agent("project scout"));
+    expect(find("user")?.description).toBe("user scout");
+    expect(find("both")?.description).toBe("project scout");
+    expect(find("project")?.source).toBe("project");
+    rmSync(userFile);
+    expect(find("user")?.source).toBe("builtin");
+  } finally {
+    rmSync(userFile, { force: true });
+    rmSync(project, { recursive: true, force: true });
+  }
+});
+
+test("tool configuration is inherited only when omitted", async () => {
+  const file = path.join(root, "agents", "tool-config.md");
+  const run = async (field: string) => {
+    writeFileSync(file, `---\nname: tool-config\ndescription: tool config\n${field}\n---\n`);
+    return tool.execute("tools", { agent: "tool-config", task: "ARGV" }, undefined, undefined, ctx);
+  };
+  try {
+    const args = async (field: string): Promise<string[]> => JSON.parse((await run(field)).content[0].text);
+    const defaults = await args("");
+    expect(defaults).not.toContain("--tools");
+    expect(defaults).not.toContain("--no-tools");
+    expect(await args("tools: []")).toContain("--no-tools");
+    for (const field of ["tools: [read, ls]", "tools: read, ls"]) {
+      const argv = await args(field);
+      expect(argv[argv.indexOf("--tools") + 1]).toBe("read,ls");
+    }
+    for (const value of ["false", "null", "{}", "[read, 1]", "' '"]) {
+      const result = await run(`tools: ${value}`);
+      expect(result.details.isError).toBe(true);
+      expect(result.content[0].text).toContain("Invalid tools");
+    }
+  } finally {
+    rmSync(file, { force: true });
+  }
+});
+
+test("central models override chosen agents and fall back safely", async () => {
+  const { discoverAgents } = await import("../src/agents.ts");
+  const config = path.join(root, "subagents.json");
+  const userFile = path.join(root, "agents", "configured.md");
+  const projectDir = path.join(root, "models-project", ".pi", "agents");
+  mkdirSync(projectDir, { recursive: true });
+  const definition = "---\nname: configured\ndescription: configured agent\nmodel: front/model\n---\nPrompt\n";
+  writeFileSync(userFile, definition);
+  writeFileSync(path.join(projectDir, "configured.md"), definition);
+  try {
+    const cwd = path.join(root, "models-project");
+    const find = (scope: "user" | "both" | "project") => discoverAgents(cwd, scope).agents.find((a) => a.name === "configured");
+    expect(find("user")?.model).toBe("front/model");
+    writeFileSync(config, JSON.stringify({ models: { configured: "central/model", scout: "central/scout" } }));
+    for (const scope of ["user", "both", "project"] as const) expect(find(scope)?.model).toBe("central/model");
+    expect(discoverAgents(cwd, "user").agents.find((a) => a.name === "scout")?.model).toBe("central/scout");
+    const result = await tool.execute("model", { agent: "configured", task: "hello" }, undefined, undefined, ctx);
+    expect(result.details.results[0].model).toBe("central/model");
+    writeFileSync(config, "invalid json");
+    expect(find("user")?.model).toBe("front/model");
+    writeFileSync(config, JSON.stringify({ models: { configured: 42 } }));
+    expect(find("user")?.model).toBe("front/model");
+  } finally {
+    rmSync(config, { force: true });
+    rmSync(userFile, { force: true });
+    rmSync(path.join(root, "models-project"), { recursive: true, force: true });
+  }
+});
+
+test("npm package includes built-in definitions", () => {
+  const output = execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], { cwd: path.resolve(import.meta.dir, ".."), encoding: "utf8" });
+  const packed = JSON.parse(output);
+  const entry = Array.isArray(packed) ? packed[0] : packed["pi-subagents-lite"];
+  const files = entry.files.map((file: { path: string }) => file.path);
+  for (const name of ["scout", "implement", "orchestrator", "reviewer"]) expect(files).toContain(`agents/${name}.md`);
+});
+
+test("description and execution use the same discovered agents", async () => {
+  expect(tool.description).toContain("one: first agent");
+  writeFileSync(path.join(root, "agents", "two.md"), "---\nname: two\ndescription: second agent\n---\nPrompt\n");
+  handlers.session_start({}, ctx);
+  expect(tool.description).toContain("two: second agent");
+  const result = await tool.execute("1", { agent: "two", task: "hello" }, undefined, undefined, ctx);
+  expect(result.content[0].text).toBe("hello");
+  expect(result.details.isError).toBe(false);
+});
+
+test("noninteractive project agents require explicit approval or trust", async () => {
+  const dir = path.join(root, ".pi", "agents");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(dir, "project.md"), "---\nname: project\ndescription: project agent\n---\nPrompt\n");
+  const result = await tool.execute("project", { agent: "project", task: "hello", agentScope: "project" }, undefined, undefined, { ...ctx, hasUI: false });
+  expect(result.details.isError).toBe(true);
+  expect(result.content[0].text).toContain("no UI");
+  const bypass = await tool.execute("project", { agent: "project", task: "hello", agentScope: "project", confirmProjectAgents: false }, undefined, undefined, { ...ctx, hasUI: false });
+  expect(bypass.content[0].text).toBe("hello");
+  const trusted = await tool.execute("project", { agent: "project", task: "hello", agentScope: "project" }, undefined, undefined, { ...ctx, hasUI: false, isProjectTrusted: () => true });
+  expect(trusted.content[0].text).toBe("hello");
+});
+
+test("session shutdown cancels a dispatch awaiting confirmation", async () => {
+  let approve!: (value: boolean) => void;
+  const pending = tool.execute("confirm", { agent: "project", task: "hello", agentScope: "project", background: true }, undefined, undefined, {
+    ...ctx, isProjectTrusted: () => false, ui: { confirm: () => new Promise<boolean>((resolve) => { approve = resolve; }) },
+  });
+  await handlers.session_shutdown({ reason: "resume" });
+  approve(true);
+  const result = await pending;
+  expect(result.details.isError).toBe(true);
+  expect(result.content[0].text).toContain("session ended");
+  expect(JSON.parse((await statusTool.execute("status", {})).content[0].text)).toEqual([]);
+});
+
+test("package discovery disables the legacy entry", async () => {
+  const { DefaultPackageManager, SettingsManager } = await import("@earendil-works/pi-coding-agent");
+  const legacy = path.join(root, "extensions", "subagent");
+  mkdirSync(legacy, { recursive: true });
+  writeFileSync(path.join(legacy, "index.ts"), "export default function() {}\n");
+  const settingsManager = SettingsManager.inMemory({
+    packages: [path.resolve(import.meta.dir, "..")],
+    extensions: ["-extensions/subagent/index.ts"]
+  });
+  const manager = new DefaultPackageManager({ cwd: root, agentDir: root, settingsManager });
+  const { extensions } = await manager.resolve();
+  expect(extensions.find((entry) => entry.path === path.join(legacy, "index.ts"))?.enabled).toBe(false);
+  expect(extensions.find((entry) => entry.path === path.resolve(import.meta.dir, "../src/extension.ts"))?.enabled).toBe(true);
+});
+
+test("background jobs report progress, results, cancellation and session cleanup", async () => {
+  const query = async (params: any) => params.id && !params.cancel ? fullStatus(params) : JSON.parse((await statusTool.execute("status", params)).content[0].text);
+  const start = async (params: object) => {
+    const result = await tool.execute("bg", { ...params, background: true }, undefined, () => { throw new Error("late update"); }, ctx);
+    return result.content[0].text.split(": ")[1];
+  };
+  const wait = async (id: string) => {
+    for (let i = 0; i < 100; i++) {
+      const job = await query({ id });
+      if (job.status !== "running") return job;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    throw new Error("job timed out");
+  };
+  const id = await start({ tasks: [{ agent: "one", task: "WAIT a" }, { agent: "one", task: "WAIT b" }] });
+  expect((await query({ id })).results).toHaveLength(2);
+  const progress = (await statusTool.execute("status", { id })).details;
+  expect(progress.children.map((child: any) => [child.agent, child.task])).toEqual([["one", "WAIT a"], ["one", "WAIT b"]]);
+  expect(progress.children.every((child: any) => ["pending", "running", "completed"].includes(child.status) && typeof child.action === "string")).toBe(true);
+  expect((await query({})).some((job: any) => job.id === id)).toBe(true);
+  const done = await wait(id);
+  expect(done.status).toBe("completed");
+  expect(done.results.map((r: any) => r.status)).toEqual(["completed", "completed"]);
+  expect(done.output).toContain("WAIT b");
+  const runningChain = await start({ chain: [{ agent: "one", task: "WAIT first" }, { agent: "one", task: "second" }] });
+  const chainProgress = (await statusTool.execute("status", { id: runningChain })).details;
+  expect(["pending", "running"]).toContain(chainProgress.children[0].status);
+  expect(chainProgress.children[1].status).toBe("pending");
+  await wait(runningChain);
+  const chain = await start({ chain: [{ agent: "missing", task: "x" }, { agent: "one", task: "y" }] });
+  const failedChain = await wait(chain);
+  expect(failedChain.status).toBe("failed");
+  expect(failedChain.results.map((r: any) => r.status)).toEqual(["failed", "aborted"]);
+  expect((await statusTool.execute("status", { id: chain })).details.children.map((child: any) => child.status)).toEqual(["failed", "aborted"]);
+  const aborted = await start({ agent: "one", task: "ABORT" });
+  expect((await wait(aborted)).status).toBe("aborted");
+  expect((await statusTool.execute("status", { id: aborted })).details.children).toBeUndefined();
+  const emptyChain = await start({ chain: [], tasks: [{ agent: "one", task: "WAIT mode" }] });
+  const initial = await query({ id: emptyChain });
+  expect(initial.mode).toBe("parallel");
+  expect(initial.results).toHaveLength(1);
+  expect((await wait(emptyChain)).status).toBe("completed");
+  const queued = await start({ tasks: Array.from({ length: 5 }, (_, i) => ({ agent: "one", task: `WAIT ${i}` })) });
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  expect((await query({ id: queued })).results.filter((r: any) => r.status === "pending")).toHaveLength(1);
+  await query({ id: queued, cancel: true });
+  expect((await wait(queued)).results.every((r: any) => r.status === "aborted")).toBe(true);
+  const canceled = await start({ agent: "one", task: "WAIT cancel" });
+  await query({ id: canceled, cancel: true });
+  expect((await wait(canceled)).status).toBe("aborted");
+  const cleared = await start({ agent: "one", task: "WAIT shutdown" });
+  await handlers.session_shutdown({});
+  expect((await statusTool.execute("status", { id: cleared })).content[0].text).toContain("Unknown job");
+});
+
+test("completion notifies the interactive agent but not after shutdown", async () => {
+  notifications.length = 0;
+  const interactive = { ...ctx, hasUI: true };
+  const started = await tool.execute("notify", { agent: "one", task: "hello", background: true }, undefined, undefined, interactive);
+  const id = started.content[0].text.split(": ")[1];
+  for (let i = 0; i < 100 && notifications.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(notifications).toHaveLength(1);
+  expect(notifications[0].message.content).toContain(id);
+  expect(notifications[0].options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
+  await tool.execute("shutdown", { agent: "one", task: "WAIT shutdown", background: true }, undefined, undefined, interactive);
+  await handlers.session_shutdown({});
+  expect(notifications).toHaveLength(1);
+  const noninteractive = await tool.execute("noninteractive", { agent: "one", task: "hello", background: true }, undefined, undefined, { ...ctx, hasUI: false });
+  expect(noninteractive.details.isError).toBe(true);
+  expect(noninteractive.content[0].text).toContain("require a UI-capable session");
+  expect(JSON.parse((await statusTool.execute("status", {})).content[0].text)).toEqual([]);
+  expect(notifications).toHaveLength(1);
+  await handlers.session_shutdown({});
+});
+
+test("parallel notification summarizes the entire job", async () => {
+  notifications.length = 0;
+  const result = await tool.execute("parallel-notify", { tasks: [
+    { agent: "one", task: "first" }, { agent: "one", task: "last" },
+  ], background: true }, undefined, undefined, ctx);
+  const id = result.content[0].text.split(": ")[1];
+  for (let i = 0; i < 100 && notifications.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(notifications[0].message.content).toContain(`${id}: completed — 2/2 completed`);
+  expect(notifications[0].message.content).not.toContain("last");
+  await handlers.session_shutdown({});
+});
+
+test("invalid foreground parameters return errors", async () => {
+  for (const params of [
+    {}, { agent: "one" }, { agent: "one", task: "x", tasks: "invalid" },
+    { chain: [null] }, { chain: [{ agent: "one" }] }, { tasks: [{ agent: "one", task: 42 }] },
+  ]) {
+    const result = await tool.execute("invalid", params, undefined, undefined, ctx);
+    expect(result.details.isError).toBe(true);
+  }
+});
+
+test("nearby completions share a notification and include failure reasons", async () => {
+  notifications.length = 0;
+  const start = async (agent: string) => {
+    const result = await tool.execute("batch", { agent, task: "hello", background: true }, undefined, undefined, ctx);
+    return result.content[0].text.split(": ")[1];
+  };
+  const [good, bad] = await Promise.all([start("one"), start("missing")]);
+  for (let i = 0; i < 100 && notifications.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(notifications).toHaveLength(1);
+  expect(notifications[0].message.content).toContain(good);
+  expect(notifications[0].message.content).toContain(bad);
+  const failed = (await statusTool.execute("status", { id: bad })).details;
+  expect(failed.status).toBe("failed");
+  expect(notifications[0].message.content).toContain(failed.conclusion);
+  await handlers.session_shutdown({});
+});
+
+test("concurrency is shared across jobs and waiting cancellation does not consume a slot", async () => {
+  let running = 0;
+  let ready!: () => void;
+  const started = new Promise<void>((resolve) => { ready = resolve; });
+  const foreground = tool.execute("limit", {
+    tasks: Array.from({ length: 4 }, (_, i) => ({ agent: "one", task: `WAIT limit ${i}` }))
+  }, undefined, (update: any) => {
+    running = update.details.results.filter((result: any) => result.status === "running").length;
+    if (running === 4) ready();
+  }, ctx);
+  await started;
+
+  const background = await tool.execute("queued", { agent: "one", task: "WAIT queued", background: true }, undefined, undefined, ctx);
+  const id = background.content[0].text.split(": ")[1];
+  expect((await fullStatus({ id })).results[0].status).toBe("pending");
+  expect((await statusTool.execute("status", { id })).details.conclusion).toBe("Queued");
+  await statusTool.execute("status", { id, cancel: true });
+  let canceled: any;
+  for (let i = 0; i < 50; i++) {
+    canceled = await statusTool.execute("status", { id });
+    if (canceled.details.status !== "running") break;
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  expect(canceled.details.status).toBe("aborted");
+  expect(running).toBe(4);
+
+  const controller = new AbortController();
+  let waitingStarted = false;
+  const waiting = tool.execute("waiting", { agent: "one", task: "WAIT canceled" }, controller.signal, () => { waitingStarted = true; }, ctx);
+  controller.abort();
+  expect((await waiting).details.results[0].status).toBe("aborted");
+  expect(waitingStarted).toBe(false);
+  expect((await foreground).details.isError).toBe(false);
+  const after = await tool.execute("after", { agent: "one", task: "after" }, undefined, undefined, ctx);
+  expect(after.details.isError).toBe(false);
+  await handlers.session_shutdown({});
+});
+
+test("parallel worker exceptions cancel and drain other workers", async () => {
+  const updates: any[] = [];
+  let running = 0;
+  let threw = false;
+  const dispatch = tool.execute("failure", {
+    tasks: Array.from({ length: 5 }, (_, i) => ({ agent: "one", task: `WAIT ${i}` }))
+  }, undefined, (update: any) => {
+    updates.push(update.details.results.map((result: any) => result.status));
+    if (!threw && updates.at(-1).filter((status: string) => status === "running").length > running) {
+      running++;
+      if (running === 2) {
+        threw = true;
+        throw new Error("update failed");
+      }
+    }
+  }, ctx);
+
+  await expect(dispatch).rejects.toThrow("update failed");
+  expect(updates.some((statuses) => statuses.includes("aborted"))).toBe(true);
+  expect(updates.every((statuses) => statuses[4] === "pending")).toBe(true);
+  const count = updates.length;
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  expect(updates).toHaveLength(count);
+});
+
+test("streaming update exceptions reject parallel dispatch after cleanup", async () => {
+  const dispatch = tool.execute("stream-failure", {
+    tasks: [{ agent: "one", task: "hello" }, { agent: "one", task: "WAIT sibling" }]
+  }, undefined, (update: any) => {
+    if (update.details.results.some((result: any) => result.messages.length)) throw new Error("stream failed");
+  }, ctx);
+  await expect(dispatch).rejects.toThrow("stream failed");
+});
+
+test("status lists summaries and caps model-visible detail without losing results", async () => {
+  const { DEFAULT_MAX_BYTES } = await import("@earendil-works/pi-coding-agent");
+  const started = await tool.execute("bg", { agent: "one", task: "LARGE", background: true }, undefined, undefined, ctx);
+  const id = started.content[0].text.split(": ")[1];
+  let response: any;
+  for (let i = 0; i < 100; i++) {
+    response = await statusTool.execute("status", { id });
+    if (response.details.status !== "running") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  expect(response.details.status).toBe("completed");
+  expect((await fullStatus({ id })).results[0].messages[0].content[0].text).toBe("大".repeat(30000));
+  expect(Buffer.byteLength(response.content[0].text)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
+  expect(response.details.conclusion.length).toBeLessThanOrEqual(240);
+  const list = JSON.parse((await statusTool.execute("status", {})).content[0].text);
+  expect(list.find((job: any) => job.id === id).status).toBe("completed");
+  await handlers.session_shutdown({});
+});
+
+test("parallel output has a total cap and preserves full UTF-8 results", async () => {
+  const { DEFAULT_MAX_BYTES } = await import("@earendil-works/pi-coding-agent");
+  const result = await tool.execute("parallel-large", {
+    tasks: [{ agent: "one", task: "LARGE" }, { agent: "one", task: "LARGE" }]
+  }, undefined, undefined, ctx);
+  const text = result.content[0].text;
+  expect(Buffer.byteLength(text)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
+  expect(text).toContain("Output truncated");
+  expect(text).not.toContain("�");
+  expect(result.details.results.map((r: any) => r.messages[0].content[0].text)).toEqual(["大".repeat(30000), "大".repeat(30000)]);
+});
+
+test("large status lists are capped with full summaries in details", async () => {
+  const { DEFAULT_MAX_BYTES } = await import("@earendil-works/pi-coding-agent");
+  const agent = "missing".repeat(10000);
+  const started = await tool.execute("bg-list", { agent, task: "x", background: true }, undefined, undefined, ctx);
+  const id = started.content[0].text.split(": ")[1];
+  const list = await statusTool.execute("status", {});
+  expect(Buffer.byteLength(list.content[0].text)).toBeLessThanOrEqual(DEFAULT_MAX_BYTES);
+  expect(list.details.find((job: any) => job.id === id).conclusion.length).toBeLessThanOrEqual(240);
+  expect((await fullStatus({})).find((job: any) => job.id === id).results[0].agent).toBe(agent);
+  await handlers.session_shutdown({});
+});
+
+test("passes all final text blocks to the next chain step", async () => {
+  const result = await tool.execute("parts", { chain: [
+    { agent: "one", task: "PARTS" }, { agent: "one", task: "Review: {previous}" },
+  ] }, undefined, undefined, ctx);
+  expect(result.content[0].text).toBe("Review: findings\ntests passed");
+});
+
+test("malformed worker output and empty success fail only the affected children", async () => {
+  const tasks = ["RAW null", "RAW {", 'RAW {"type":"message_end"}', 'RAW {"type":"message_end","message":{"role":"assistant","content":[]}}', "EMPTY", "healthy"];
+  const result = await tool.execute("bad-stream", { tasks: tasks.map(task => ({ agent: "one", task })) }, undefined, undefined, ctx);
+  expect(result.details.results.map((r: any) => r.status)).toEqual(["failed", "failed", "failed", "failed", "failed", "completed"]);
+  expect(result.details.results[0].errorMessage).toContain("Invalid JSON event");
+  expect(result.details.results[4].errorMessage).toContain("without an assistant message");
+});
+
+test("stderr is bounded and marked without cutting a Unicode character", async () => {
+  const result = await tool.execute("stderr", { agent: "one", task: "STDERR" }, undefined, undefined, ctx);
+  const stderr = result.details.results[0].stderr;
+  expect(stderr).toBe("界".repeat(Math.floor(65536 / 3)) + "\n[stderr truncated]");
+});
+
+test("completed history evicts the oldest, reports it, and preserves running jobs", async () => {
+  notifications.length = 0;
+  const start = async (agent: string, task: string) => (await tool.execute("history", { agent, task, background: true }, undefined, undefined, ctx)).content[0].text.split(": ")[1];
+  const active = await start("one", "WAIT active");
+  const big = "x".repeat(6 * 1024 * 1024);
+  const first = await start("missing", big);
+  const cursor = JSON.parse((await statusTool.execute("status", { id: first, offset: 0 })).content[0].text);
+  const second = await start("missing", big);
+  await start("missing", big);
+  const oversized = await start("missing", big.repeat(3));
+  for (let i = 0; i < 100 && !notifications.some(n => n.message.content.includes("released results")); i++) await new Promise(r => setTimeout(r, 10));
+  const notices = notifications.map(n => n.message.content).join("\n");
+  for (const id of [first, oversized]) {
+    expect(notices).toContain(`released results for ${id}`);
+    expect((await statusTool.execute("status", { id })).content[0].text).toContain("Unknown job");
+  }
+  expect((await statusTool.execute("status", { id: first, offset: cursor.nextOffset, snapshot: cursor.snapshot })).content[0].text).toContain("expired");
+  for (const id of [active, second]) expect((await statusTool.execute("status", { id })).details.id).toBe(id);
+  await handlers.session_shutdown({});
+});
+
+test("decodes split UTF-8 on stdout and stderr", async () => {
+  const result = await tool.execute("utf8", { agent: "one", task: "UTF8" }, undefined, undefined, ctx);
+  expect(result.content[0].text).toBe("中文");
+  expect(result.details.results[0].stderr).toBe("错误");
+});
+
+test.skipIf(process.platform === "win32")("cancellation kills descendants even after the parent exits", async () => {
+  const ready = path.join(root, "tree-ready");
+  const controller = new AbortController();
+  const result = tool.execute("tree", { agent: "one", task: `TREE ${ready}` }, controller.signal, undefined, ctx);
+  try {
+    for (let i = 0; i < 200 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(existsSync(ready)).toBe(true);
+    controller.abort();
+    expect((await result).details.results[0].status).toBe("aborted");
+  } finally {
+    controller.abort();
+    rmSync(ready, { force: true });
+  }
+}, 10000);
+
+test.skipIf(process.platform === "win32")("session shutdown signals background descendants", async () => {
+  const ready = path.join(root, "shutdown-ready");
+  await tool.execute("shutdown-tree", { agent: "one", task: `TREE ${ready}`, background: true }, undefined, undefined, ctx);
+  try {
+    for (let i = 0; i < 200 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(existsSync(ready)).toBe(true);
+    await handlers.session_shutdown({});
+    for (let i = 0; i < 200 && !existsSync(`${ready}.term`); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(existsSync(`${ready}.term`)).toBe(true);
+  } finally {
+    await handlers.session_shutdown({});
+  }
+}, 10000);
+
+for (const background of [false, true]) test.skipIf(process.platform === "win32")(`${background ? "shutdown" : "abort"} waits for descendants that closed their pipes`, async () => {
+  const ready = path.join(root, `closed-ready-${background}`);
+  const controller = new AbortController();
+  const dispatch = tool.execute("closed-tree", { agent: "one", task: `TREE-CLOSED ${ready}`, background }, controller.signal, undefined, ctx);
+  if (background) await dispatch;
+  let pid = 0;
+  try {
+    for (let i = 0; i < 200 && !existsSync(ready); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+    expect(existsSync(ready)).toBe(true);
+    pid = Number(readFileSync(ready, "utf8"));
+    if (background) await handlers.session_shutdown({});
+    else {
+      controller.abort();
+      expect((await dispatch).details.results[0].status).toBe("aborted");
+    }
+    expect(existsSync(`${ready}.term`)).toBe(true);
+    let state = "";
+    for (let i = 0; i < 100; i++) {
+      try { state = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim(); }
+      catch { state = ""; }
+      if (!state || state.startsWith("Z")) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(!state || state.startsWith("Z")).toBe(true);
+  } finally {
+    controller.abort();
+    if (pid) { try { process.kill(pid, "SIGKILL"); } catch {} }
+    await handlers.session_shutdown({});
+  }
+}, 10000);
+
+test("parallel and chain retain their behavior", async () => {
+  const parallel = await tool.execute("2", { tasks: [{ agent: "one", task: "a" }, { agent: "two", task: "b" }] }, undefined, undefined, ctx);
+  expect(parallel.details.results.map((r: any) => r.task)).toEqual(["a", "b"]);
+  expect(parallel.details.isError).toBe(false);
+  const chain = await tool.execute("3", { chain: [{ agent: "one", task: "first" }, { agent: "two", task: "next {previous}" }] }, undefined, undefined, ctx);
+  expect(chain.content[0].text).toBe("next first");
+  const dollars = "$& $$ $` $'";
+  const literal = await tool.execute("dollars", { chain: [{ agent: "one", task: dollars }, { agent: "two", task: "before {previous} after {previous}" }] }, undefined, undefined, ctx);
+  expect(literal.content[0].text).toBe(`before ${dollars} after ${dollars}`);
+  const failed = await tool.execute("4", { agent: "missing", task: "x" }, undefined, undefined, ctx);
+  expect(failed.details.isError).toBe(true);
+});

@@ -1,0 +1,1667 @@
+/**
+ * Subagent Tool - Delegate tasks to specialized agents
+ *
+ * Spawns a separate `pi` process for each subagent invocation,
+ * giving it an isolated context window.
+ *
+ * Supports three modes:
+ *   - Single: { agent: "name", task: "..." }
+ *   - Parallel: { tasks: [{ agent: "name", task: "..." }, ...] }
+ *   - Chain: { chain: [{ agent: "name", task: "... {previous} ..." }, ...] }
+ *
+ * Uses JSON mode to capture structured output from subagents.
+ */
+
+import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import type { AgentToolResult, ThinkingLevel } from "@earendil-works/pi-agent-core";
+import type { Message } from "@earendil-works/pi-ai";
+import {
+	CONFIG_DIR_NAME,
+	DEFAULT_MAX_BYTES,
+	DEFAULT_MAX_LINES,
+	type ExtensionAPI,
+	formatReadLineRange,
+	getAgentDir,
+	getMarkdownTheme,
+	type JsonAgentSessionEvent,
+	truncateHead,
+	withFileMutationQueue,
+} from "@earendil-works/pi-coding-agent";
+import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
+import { Type } from "typebox";
+import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import { createTasksView, lastAction, short } from "./tasks-view.ts";
+
+const MAX_PARALLEL_TASKS = 8;
+const MAX_CONCURRENCY = 4;
+const SNAPSHOT_BUDGET = 8 * 1024 * 1024;
+const HISTORY_BUDGET = 16 * 1024 * 1024;
+const STDERR_LIMIT = 64 * 1024;
+const COLLAPSED_ITEM_COUNT = 10;
+const PER_TASK_OUTPUT_CAP = 50 * 1024;
+const TRUNCATION_NOTICE_RESERVE = 256;
+
+function formatTokens(count: number): string {
+	if (count < 1000) return count.toString();
+	if (count < 10000) return `${(count / 1000).toFixed(1)}k`;
+	if (count < 1000000) return `${Math.round(count / 1000)}k`;
+	return `${(count / 1000000).toFixed(1)}M`;
+}
+
+function formatUsageStats(
+	usage: {
+		input: number;
+		output: number;
+		cacheRead: number;
+		cacheWrite: number;
+		cost: number;
+		contextTokens?: number;
+		turns?: number;
+	},
+	model?: string,
+): string {
+	const parts: string[] = [];
+	if (usage.turns) parts.push(`${usage.turns} turn${usage.turns > 1 ? "s" : ""}`);
+	if (usage.input) parts.push(`↑${formatTokens(usage.input)}`);
+	if (usage.output) parts.push(`↓${formatTokens(usage.output)}`);
+	if (usage.cacheRead) parts.push(`R${formatTokens(usage.cacheRead)}`);
+	if (usage.cacheWrite) parts.push(`W${formatTokens(usage.cacheWrite)}`);
+	if (usage.cost) parts.push(`$${usage.cost.toFixed(4)}`);
+	if (usage.contextTokens && usage.contextTokens > 0) {
+		parts.push(`ctx:${formatTokens(usage.contextTokens)}`);
+	}
+	if (model) parts.push(model);
+	return parts.join(" ");
+}
+
+function formatToolCall(
+	toolName: string,
+	args: Record<string, unknown>,
+	themeFg: (color: any, text: string) => string,
+): string {
+	const shortenPath = (p: string) => {
+		const home = os.homedir();
+		return p.startsWith(home) ? `~${p.slice(home.length)}` : p;
+	};
+
+	switch (toolName) {
+		case "bash": {
+			const command = (args.command as string) || "...";
+			const preview = command.length > 60 ? `${command.slice(0, 60)}...` : command;
+			return themeFg("muted", "$ ") + themeFg("toolOutput", preview);
+		}
+		case "read": {
+			const rawPath = (args.file_path || args.path || "...") as string;
+			const filePath = shortenPath(rawPath);
+			const lineRange = formatReadLineRange(args.offset, args.limit);
+			let text = themeFg("accent", filePath);
+			if (lineRange) {
+				text += themeFg("warning", lineRange);
+			}
+			return themeFg("muted", "read ") + text;
+		}
+		case "write": {
+			const rawPath = (args.file_path || args.path || "...") as string;
+			const filePath = shortenPath(rawPath);
+			const content = (args.content || "") as string;
+			const lines = content.split("\n").length;
+			let text = themeFg("muted", "write ") + themeFg("accent", filePath);
+			if (lines > 1) text += themeFg("dim", ` (${lines} lines)`);
+			return text;
+		}
+		case "edit": {
+			const rawPath = (args.file_path || args.path || "...") as string;
+			return themeFg("muted", "edit ") + themeFg("accent", shortenPath(rawPath));
+		}
+		case "ls": {
+			const rawPath = (args.path || ".") as string;
+			return themeFg("muted", "ls ") + themeFg("accent", shortenPath(rawPath));
+		}
+		case "find": {
+			const pattern = (args.pattern || "*") as string;
+			const rawPath = (args.path || ".") as string;
+			return themeFg("muted", "find ") + themeFg("accent", pattern) + themeFg("dim", ` in ${shortenPath(rawPath)}`);
+		}
+		case "grep": {
+			const pattern = (args.pattern || "") as string;
+			const rawPath = (args.path || ".") as string;
+			return (
+				themeFg("muted", "grep ") +
+				themeFg("accent", `/${pattern}/`) +
+				themeFg("dim", ` in ${shortenPath(rawPath)}`)
+			);
+		}
+		default: {
+			const argsStr = JSON.stringify(args);
+			const preview = argsStr.length > 50 ? `${argsStr.slice(0, 50)}...` : argsStr;
+			return themeFg("accent", toolName) + themeFg("dim", ` ${preview}`);
+		}
+	}
+}
+
+interface UsageStats {
+	input: number;
+	output: number;
+	cacheRead: number;
+	cacheWrite: number;
+	cost: number;
+	contextTokens: number;
+	turns: number;
+}
+
+type ChildStatus = "pending" | "running" | "completed" | "failed" | "aborted";
+
+interface SingleResult {
+	agent: string;
+	agentSource: AgentConfig["source"] | "unknown";
+	task: string;
+	status: ChildStatus;
+	exitCode: number | null;
+	messages: Message[];
+	stderr: string;
+	usage: UsageStats;
+	model?: string;
+	stopReason?: string;
+	errorMessage?: string;
+	terminationSignal?: NodeJS.Signals;
+	step?: number;
+}
+
+interface SubagentDetails {
+	mode: "single" | "parallel" | "chain";
+	results: SingleResult[];
+	isError: boolean;
+}
+
+function getFinalOutput(messages: Message[]): string {
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const msg = messages[i];
+		if (msg.role === "assistant") {
+			const text = msg.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+			if (text) return text;
+		}
+	}
+	return "";
+}
+
+function isFailedResult(result: SingleResult): boolean {
+	return result.status === "failed" || result.status === "aborted";
+}
+
+function getFailureEvidence(result: SingleResult): string {
+	const evidence: string[] = [];
+	const seen = new Set<string>();
+	const add = (label: string, value: string | undefined) => {
+		const text = value?.trim();
+		if (!text || seen.has(text)) return;
+		seen.add(text);
+		evidence.push(`${label}: ${text}`);
+	};
+
+	add("Error", result.errorMessage);
+	add("Signal", result.terminationSignal);
+	add("stderr", result.stderr);
+	add("Assistant output", getFinalOutput(result.messages));
+	return evidence.join("\n\n") || "(no output)";
+}
+
+function getFailureSummary(result: SingleResult): string {
+	return (
+		result.errorMessage?.trim() ||
+		(result.terminationSignal ? `Terminated by signal ${result.terminationSignal}` : "") ||
+		result.stderr.trim() ||
+		getFinalOutput(result.messages) ||
+		"(no output)"
+	);
+}
+
+function getResultOutput(result: SingleResult): string {
+	return isFailedResult(result) ? getFailureEvidence(result) : getFinalOutput(result.messages) || "(no output)";
+}
+
+function truncateParallelOutput(output: string): string {
+	const byteLength = Buffer.byteLength(output, "utf8");
+	if (byteLength <= PER_TASK_OUTPUT_CAP) return output;
+
+	const bytes = Buffer.from(output, "utf8");
+	let end = PER_TASK_OUTPUT_CAP;
+	while ((bytes[end] & 0xc0) === 0x80) end--;
+	return `${bytes.subarray(0, end).toString("utf8")}\n\n[Output truncated: ${byteLength - end} bytes omitted. Full output preserved in tool details.]`;
+}
+
+function truncateModelOutput(output: string): string {
+	const initial = truncateHead(output);
+	if (!initial.truncated) return output;
+
+	const body = truncateHead(output, {
+		maxLines: DEFAULT_MAX_LINES - 2,
+		maxBytes: DEFAULT_MAX_BYTES - TRUNCATION_NOTICE_RESERVE,
+	});
+	const omittedBytes = initial.totalBytes - body.outputBytes;
+	const notice = `[Output truncated: ${omittedBytes} bytes omitted. Full output preserved in tool details.]`;
+	return body.content ? `${body.content}\n\n${notice}` : notice;
+}
+
+type DisplayItem = { type: "text"; text: string } | { type: "toolCall"; name: string; args: Record<string, any> };
+
+function getDisplayItems(messages: Message[]): DisplayItem[] {
+	const items: DisplayItem[] = [];
+	for (const msg of messages) {
+		if (msg.role === "assistant") {
+			for (const part of msg.content) {
+				if (part.type === "text") items.push({ type: "text", text: part.text });
+				else if (part.type === "toolCall") items.push({ type: "toolCall", name: part.name, args: part.arguments });
+			}
+		}
+	}
+	return items;
+}
+
+async function mapWithConcurrencyLimit<TIn, TOut>(
+	items: TIn[],
+	concurrency: number,
+	fn: (item: TIn, index: number, signal: AbortSignal) => Promise<TOut>,
+): Promise<TOut[]> {
+	if (items.length === 0) return [];
+	const limit = Math.max(1, Math.min(concurrency, items.length));
+	const results: TOut[] = new Array(items.length);
+	let nextIndex = 0;
+	const controller = new AbortController();
+	let failure: { error: unknown } | undefined;
+	const workers = new Array(limit).fill(null).map(async () => {
+		try {
+			while (!controller.signal.aborted) {
+				const current = nextIndex++;
+				if (current >= items.length) return;
+				results[current] = await fn(items[current], current, controller.signal);
+			}
+		} catch (error) {
+			if (!failure) {
+				failure = { error };
+				controller.abort();
+			}
+		}
+	});
+	await Promise.all(workers);
+	if (failure) throw failure.error;
+	return results;
+}
+
+async function writePromptToTempFile(agentName: string, prompt: string): Promise<{ dir: string; filePath: string }> {
+	const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
+	const safeName = agentName.replace(/[^\w.-]+/g, "_");
+	const filePath = path.join(tmpDir, `prompt-${safeName}.md`);
+	await withFileMutationQueue(filePath, async () => {
+		await fs.promises.writeFile(filePath, prompt, { encoding: "utf-8", mode: 0o600 });
+	});
+	return { dir: tmpDir, filePath };
+}
+
+function getPiInvocation(args: string[]): { command: string; args: string[] } {
+	const currentScript = process.argv[1];
+	// Bun-compiled binaries report their embedded entry as argv[1]: "/$bunfs/root/..." on
+	// POSIX and "B:/~BUN/root/..." on Windows. fs.existsSync() resolves these inside Bun.
+	const isBunVirtualScript =
+		currentScript !== undefined &&
+		(currentScript.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(currentScript));
+	if (currentScript && !isBunVirtualScript && fs.existsSync(currentScript)) {
+		return { command: process.execPath, args: [currentScript, ...args] };
+	}
+
+	const execName = path.basename(process.execPath).toLowerCase();
+	const isGenericRuntime = /^(node|bun)(\.exe)?$/.test(execName);
+	if (!isGenericRuntime) {
+		return { command: process.execPath, args };
+	}
+
+	return { command: "pi", args };
+}
+
+type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
+
+interface DispatchDefaults {
+	model?: string;
+	thinkingLevel?: ThinkingLevel;
+}
+
+interface ProcessOutcome {
+	code: number | null;
+	signal: NodeJS.Signals | null;
+	spawnError?: Error;
+}
+
+interface ResolvedAgent {
+	agent?: AgentConfig;
+	available: AgentConfig[];
+	cwd: string;
+}
+
+function resolveAgent(defaultCwd: string, scope: AgentScope, name: string, cwd?: string): ResolvedAgent {
+	const effectiveCwd = path.resolve(defaultCwd, cwd ?? ".");
+	const discovery = discoverAgents(effectiveCwd, scope);
+	return {
+		agent: discovery.agents.find((candidate) => candidate.name === name),
+		available: discovery.agents,
+		cwd: effectiveCwd,
+	};
+}
+
+function createUnstartedResult(
+	agent: string,
+	task: string,
+	step: number | undefined,
+	status: "aborted" | "failed",
+	errorMessage?: string,
+): SingleResult {
+	return {
+		agent,
+		agentSource: "unknown",
+		task,
+		status,
+		exitCode: null,
+		messages: [],
+		stderr: "",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+		errorMessage,
+		step,
+	};
+}
+
+async function runSingleAgentUnrestricted(
+	dispatchDefaults: DispatchDefaults,
+	resolvedAgent: ResolvedAgent,
+	agentName: string,
+	task: string,
+	step: number | undefined,
+	signal: AbortSignal | undefined,
+	onUpdate: OnUpdateCallback | undefined,
+	makeDetails: (results: SingleResult[]) => SubagentDetails,
+): Promise<SingleResult> {
+	if (signal?.aborted) {
+		return createUnstartedResult(agentName, task, step, "aborted", "Subagent was aborted before starting");
+	}
+
+	const effectiveCwd = resolvedAgent.cwd;
+	const agent = resolvedAgent.agent;
+	if (!agent) {
+		const available = resolvedAgent.available.map((candidate) => `"${candidate.name}"`).join(", ") || "none";
+		return createUnstartedResult(
+			agentName,
+			task,
+			step,
+			"failed",
+			`Unknown agent: "${agentName}". Available agents: ${available}.`,
+		);
+	}
+
+	const args: string[] = ["--mode", "json", "-p", "--no-session"];
+	const inheritsDispatchConfig = !agent.model;
+	const model = agent.model ?? dispatchDefaults.model;
+	if (model) args.push("--model", model);
+	if (inheritsDispatchConfig && dispatchDefaults.thinkingLevel) {
+		args.push("--thinking", dispatchDefaults.thinkingLevel);
+	}
+	if (agent.tools === null) {
+		return createUnstartedResult(agentName, task, step, "failed", `Invalid tools in ${agent.filePath}: expected a comma-separated string or a list of tool names.`);
+	}
+	if (agent.tools !== undefined) {
+		if (agent.tools.length) args.push("--tools", agent.tools.join(","));
+		else args.push("--no-tools");
+	}
+
+	let tmpPromptDir: string | null = null;
+	let tmpPromptPath: string | null = null;
+	const currentResult: SingleResult = {
+		agent: agentName,
+		agentSource: agent.source,
+		task,
+		status: "running",
+		exitCode: null,
+		messages: [],
+		stderr: "",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+		model,
+		step,
+	};
+
+	const emitUpdate = () => {
+		onUpdate?.({
+			content: [{ type: "text", text: getFinalOutput(currentResult.messages) || "(running...)" }],
+			details: makeDetails([currentResult]),
+		});
+	};
+
+	try {
+		if (agent.systemPrompt.trim()) {
+			const tmp = await writePromptToTempFile(agent.name, agent.systemPrompt);
+			tmpPromptDir = tmp.dir;
+			tmpPromptPath = tmp.filePath;
+			args.push("--append-system-prompt", tmpPromptPath);
+		}
+
+		if (signal?.aborted) {
+			currentResult.status = "aborted";
+			currentResult.errorMessage = "Subagent was aborted before starting";
+			return currentResult;
+		}
+
+		args.push(`Task: ${task}`);
+		emitUpdate();
+		let wasAborted = false;
+		let protocolError: string | undefined;
+		let stderrBytes = 0;
+		const outcome = await new Promise<ProcessOutcome>((resolve, reject) => {
+			const invocation = getPiInvocation(args);
+			let settled = false;
+			let closed = false;
+			let failure: unknown;
+			let hasFailure = false;
+			let pendingOutcome: ProcessOutcome | undefined;
+			let killTimer: ReturnType<typeof setTimeout> | undefined;
+			let buffer = "";
+
+			const processLine = (line: string) => {
+				if (protocolError || !line.trim()) return;
+				const malformed = () => {
+					protocolError = "Invalid JSON event from subagent";
+					abortProcess();
+				};
+				let event: JsonAgentSessionEvent;
+				try {
+					event = JSON.parse(line) as JsonAgentSessionEvent;
+				} catch {
+					return malformed();
+				}
+				if (typeof event?.type !== "string") return malformed();
+				if (event.type !== "message_end") return;
+				const eventMessage = event.message;
+				if (typeof eventMessage?.role !== "string") return malformed();
+				if (
+					eventMessage.role !== "user" &&
+					eventMessage.role !== "assistant" &&
+					eventMessage.role !== "toolResult"
+				) {
+					return;
+				}
+				const message = eventMessage as Message;
+				if (message.role === "assistant") {
+					const u = message.usage;
+					if (!Array.isArray(message.content) || message.content.some((p) => !p || typeof p.type !== "string" ||
+						(p.type === "text" && typeof p.text !== "string") ||
+						(p.type === "toolCall" && (typeof p.name !== "string" || !p.arguments || typeof p.arguments !== "object"))) ||
+						![u?.input, u?.output, u?.cacheRead, u?.cacheWrite, u?.totalTokens, u?.cost?.total].every(Number.isFinite) ||
+						(message.errorMessage !== undefined && typeof message.errorMessage !== "string")) return malformed();
+					currentResult.usage.turns++;
+					currentResult.usage.input += message.usage.input;
+					currentResult.usage.output += message.usage.output;
+					currentResult.usage.cacheRead += message.usage.cacheRead;
+					currentResult.usage.cacheWrite += message.usage.cacheWrite;
+					currentResult.usage.cost += message.usage.cost.total;
+					currentResult.usage.contextTokens = message.usage.totalTokens;
+					if (!currentResult.model) currentResult.model = message.model;
+					currentResult.stopReason = message.stopReason;
+					currentResult.errorMessage = message.errorMessage;
+				}
+				currentResult.messages.push(message);
+				if (!hasFailure) {
+					try {
+						emitUpdate();
+					} catch (error) {
+						hasFailure = true;
+						failure = error;
+						abortProcess();
+					}
+				}
+			};
+
+			let proc: ReturnType<typeof spawn>;
+			const finish = (result: ProcessOutcome) => {
+				if (settled) return;
+				settled = true;
+				if (killTimer) clearTimeout(killTimer);
+				if (signal) signal.removeEventListener("abort", abortProcess);
+				if (hasFailure) reject(failure);
+				else resolve(result);
+			};
+			const killTree = (signal: NodeJS.Signals) => {
+				if (!proc.pid) return;
+				if (process.platform === "win32") {
+					spawn("taskkill", ["/pid", String(proc.pid), "/t", "/f"], { stdio: "ignore" }).on("error", () => proc.kill(signal));
+				} else {
+					try { process.kill(-proc.pid, signal); } catch (error) {
+						if ((error as NodeJS.ErrnoException).code !== "ESRCH") proc.kill(signal);
+					}
+				}
+			};
+			const abortProcess = () => {
+				if (closed || wasAborted) return;
+				wasAborted = true;
+				killTree("SIGTERM");
+				if (process.platform !== "win32") {
+					killTimer = setTimeout(() => {
+						killTree("SIGKILL");
+						killTimer = undefined;
+						if (pendingOutcome) finish(pendingOutcome);
+					}, 5000);
+				}
+			};
+
+			try {
+				proc = spawn(invocation.command, invocation.args, {
+					cwd: effectiveCwd,
+					shell: false,
+					detached: process.platform !== "win32",
+					stdio: ["ignore", "pipe", "pipe"],
+				});
+			} catch (error) {
+				finish({
+					code: null,
+					signal: null,
+					spawnError: error instanceof Error ? error : new Error(String(error)),
+				});
+				return;
+			}
+
+			proc.stdout?.setEncoding("utf8");
+			proc.stderr?.setEncoding("utf8");
+			proc.stdout?.on("data", (data) => {
+				// Split only the new text, so a long line arriving in many chunks is not rescanned per chunk.
+				const lines = data.toString().split("\n");
+				lines[0] = buffer + lines[0];
+				buffer = lines.pop() || "";
+				for (const line of lines) processLine(line);
+			});
+			proc.stderr?.on("data", (data) => {
+				if (stderrBytes > STDERR_LIMIT) return;
+				const bytes = Buffer.from(data);
+				const remaining = STDERR_LIMIT - stderrBytes;
+				if (bytes.length <= remaining) currentResult.stderr += data;
+				else {
+					let end = remaining;
+					while (end > 0 && (bytes[end] & 0xc0) === 0x80) end--;
+					currentResult.stderr += bytes.toString("utf8", 0, end) + "\n[stderr truncated]";
+				}
+				stderrBytes += bytes.length;
+			});
+			proc.on("close", (code, terminationSignal) => {
+				if (buffer.trim()) processLine(buffer);
+				closed = true;
+				const result = { code, signal: terminationSignal };
+				if (killTimer && proc.pid) {
+					try {
+						process.kill(-proc.pid, 0);
+						pendingOutcome = result;
+						return;
+					} catch { /* Process group no longer exists. */ }
+				}
+				finish(result);
+			});
+			proc.on("error", (error) => {
+				finish({ code: null, signal: null, spawnError: error });
+			});
+
+			if (signal) {
+				if (signal.aborted) abortProcess();
+				else signal.addEventListener("abort", abortProcess, { once: true });
+			}
+		});
+
+		currentResult.exitCode = outcome.code;
+		currentResult.terminationSignal = outcome.signal ?? undefined;
+
+		if (protocolError) {
+			currentResult.status = "failed";
+			currentResult.errorMessage = protocolError;
+		} else if (wasAborted) {
+			currentResult.status = "aborted";
+			currentResult.errorMessage ||= "Subagent was aborted";
+		} else if (outcome.spawnError) {
+			currentResult.status = "failed";
+			currentResult.errorMessage = `Failed to spawn subagent: ${outcome.spawnError.message}`;
+		} else if (outcome.signal) {
+			currentResult.status = "failed";
+			currentResult.errorMessage ||= `Subagent terminated by signal ${outcome.signal}`;
+		} else if (outcome.code !== 0) {
+			currentResult.status = "failed";
+			currentResult.errorMessage ||= `Subagent exited with code ${outcome.code}`;
+		} else if (!currentResult.usage.turns) {
+			currentResult.status = "failed";
+			currentResult.errorMessage = "Subagent exited without an assistant message";
+		} else if (currentResult.stopReason === "aborted") {
+			currentResult.status = "aborted";
+		} else if (currentResult.stopReason === "error") {
+			currentResult.status = "failed";
+		} else {
+			currentResult.status = "completed";
+		}
+		return currentResult;
+	} finally {
+		if (tmpPromptPath) {
+			try {
+				fs.unlinkSync(tmpPromptPath);
+			} catch {
+				/* ignore */
+			}
+		}
+		if (tmpPromptDir) {
+			try {
+				fs.rmdirSync(tmpPromptDir);
+			} catch {
+				/* ignore */
+			}
+		}
+	}
+}
+
+const TaskItem = Type.Object({
+	agent: Type.String({ description: "Name of the agent to invoke" }),
+	task: Type.String({ description: "Task to delegate to the agent" }),
+	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
+});
+
+const ChainItem = Type.Object({
+	agent: Type.String({ description: "Name of the agent to invoke" }),
+	task: Type.String({ description: "Task with optional {previous} placeholder for prior output" }),
+	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process" })),
+});
+
+const AgentScopeSchema = Type.Enum(["user", "project", "both"], {
+	type: "string",
+	description: 'Which agent directories to use. Default: "user". Use "both" to include project-local agents.',
+	default: "user",
+});
+
+const SubagentParams = Type.Object({
+	background: Type.Optional(Type.Boolean({ description: "Return immediately and query progress with subagent_status." })),
+	agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
+	task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
+	tasks: Type.Optional(Type.Array(TaskItem, { description: "Array of {agent, task} for parallel execution" })),
+	chain: Type.Optional(Type.Array(ChainItem, { description: "Array of {agent, task} for sequential execution" })),
+	agentScope: Type.Optional(AgentScopeSchema),
+	confirmProjectAgents: Type.Optional(
+		Type.Boolean({ description: "Prompt before running project-local agents. Default: true.", default: true }),
+	),
+	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
+});
+
+export default function (pi: ExtensionAPI) {
+	let active = 0;
+	const queue: Array<() => void> = [];
+	const release = () => {
+		const next = queue.shift();
+		if (next) next();
+		else active--;
+	};
+
+	const runSingleAgent = async (...args: Parameters<typeof runSingleAgentUnrestricted>): Promise<SingleResult> => {
+		const signal = args[5];
+		let acquired = false;
+		if (active >= MAX_CONCURRENCY && !signal?.aborted) {
+			await new Promise<void>((resolve) => {
+				const ready = () => {
+					acquired = true;
+					signal?.removeEventListener("abort", cancel);
+					resolve();
+				};
+				const cancel = () => {
+					const index = queue.indexOf(ready);
+					if (index !== -1) queue.splice(index, 1);
+					resolve();
+				};
+				queue.push(ready);
+				signal?.addEventListener("abort", cancel, { once: true });
+			});
+		} else if (!signal?.aborted) {
+			active++;
+			acquired = true;
+		}
+		if (signal?.aborted) {
+			if (acquired) release();
+			return createUnstartedResult(args[2], args[3], args[4], "aborted", "Subagent was aborted before starting");
+		}
+		try {
+			return await runSingleAgentUnrestricted(...args);
+		} finally {
+			release();
+		}
+	};
+
+	let sessionGeneration = 0;
+	const tasksView = createTasksView(pi);
+	type Snapshot = { bytes: Buffer; start: number; jobId?: string; taskIndex?: number };
+	const snapshots = new Map<string, Snapshot>();
+	const jobs = new Map<string, {
+		controller: AbortController;
+		status: "running" | "completed" | "failed" | "aborted";
+		details: SubagentDetails;
+		output?: string;
+		completion?: Promise<void>;
+	}>();
+	// Insertion order is completion order. Running jobs never enter this budget.
+	const history = new Map<string, number>();
+	let historyBytes = 0;
+	const clearJob = (id: string) => {
+		historyBytes -= history.get(id) ?? 0;
+		history.delete(id);
+		jobs.delete(id);
+		tasksView.delete(id);
+		for (const [token, snapshot] of snapshots) {
+			if (snapshot.jobId === id) snapshots.delete(token);
+		}
+	};
+	const retainFinished = (id: string, details: SubagentDetails, output: string) => {
+		const bytes = Buffer.byteLength(output) + Buffer.byteLength(JSON.stringify(details));
+		const evicted: string[] = [];
+		if (bytes <= HISTORY_BUDGET) {
+			for (const old of history.keys()) {
+				if (history.size < 128 && historyBytes + bytes <= HISTORY_BUDGET) break;
+				clearJob(old);
+				evicted.push(old);
+			}
+			history.set(id, bytes);
+			historyBytes += bytes;
+		} else {
+			clearJob(id);
+			evicted.push(id);
+		}
+		return evicted;
+	};
+	const concise = (text: string) => short(text, 240);
+	const conclusion = (job: { status: string; details: SubagentDetails; output?: string }) => {
+		const failed = job.details.results.find((result) => result.status === "failed") ?? job.details.results.find(isFailedResult);
+		if (failed) return concise(getFailureSummary(failed));
+		if (job.status === "failed" || job.status === "aborted") return concise(job.output || job.status);
+		if (job.status === "running") {
+			const child = job.details.results[0];
+			if (job.details.mode !== "single" || !child) return "In progress";
+			if (child.status === "pending") return "Queued";
+			const action = lastAction(child.messages);
+			return action === "—" ? "Running" : action;
+		}
+		if (job.details.mode === "parallel") return `${job.details.results.length}/${job.details.results.length} completed`;
+		const last = job.details.results.at(-1);
+		return concise(last ? getFinalOutput(last.messages) || "(no output)" : job.output || "(no output)");
+	};
+	let notificationTimer: ReturnType<typeof setTimeout> | undefined;
+	const notifications: string[] = [];
+	pi.on("session_shutdown", async () => {
+		if (notificationTimer) clearTimeout(notificationTimer);
+		notificationTimer = undefined;
+		notifications.length = 0;
+		sessionGeneration++;
+		snapshots.clear();
+		history.clear();
+		historyBytes = 0;
+		tasksView.clear();
+		const active = [...jobs.values()];
+		jobs.clear();
+		for (const job of active) job.controller.abort();
+		await Promise.all(active.map((job) => job.completion));
+	});
+
+	pi.registerTool({
+		name: "subagent_status",
+		label: "Subagent status",
+		description: "List, inspect, paginate, cancel, or clear background subagent jobs.",
+		parameters: Type.Object({
+			id: Type.Optional(Type.String({ description: "Job id; omit to list jobs" })),
+			cancel: Type.Optional(Type.Boolean({ description: "Cancel the specified job" })),
+			clear: Type.Optional(Type.Boolean({ description: "Remove finished jobs; optionally specify an id" })),
+			taskIndex: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based index of a job's subtask result" })),
+			offset: Type.Optional(Type.Integer({ minimum: 0, description: "UTF-8 byte offset; start at 0 and use snapshot for subsequent pages" })),
+			snapshot: Type.Optional(Type.String({ description: "Snapshot token returned by the first page" })),
+		}),
+		async execute(_id, params) {
+			const statusText = (text: string, details?: unknown): AgentToolResult<unknown> => ({
+				content: [{ type: "text", text }], details,
+			});
+			if (params.snapshot !== undefined && (params.offset === undefined || params.offset === 0 || params.clear || params.cancel)) {
+				return statusText("A snapshot requires a nonzero offset and cannot be combined with cancel or clear.");
+			}
+			if (params.offset !== undefined && params.offset !== 0 && !params.snapshot) {
+				return statusText("A snapshot token is required for subsequent pages.");
+			}
+			if ((params.clear && (params.cancel || params.offset !== undefined || params.taskIndex !== undefined)) || (params.cancel && (params.offset !== undefined || params.taskIndex !== undefined))) {
+				return statusText("Use only one of cancel, clear, or offset.");
+			}
+			if (params.cancel && !params.id) return statusText("A job id is required to cancel.");
+			if (params.taskIndex !== undefined && !params.id) return statusText("A job id is required to select a subtask.");
+			if (params.clear) {
+				if (params.id) {
+					const job = jobs.get(params.id);
+					if (!job) return statusText(`Unknown job: ${params.id}`);
+					if (job.status === "running") return statusText("Cannot clear a running job.");
+					clearJob(params.id);
+					return statusText(`Cleared job: ${params.id}`);
+				}
+				let count = 0;
+				for (const [id, job] of jobs) {
+					if (job.status !== "running") { clearJob(id); count++; }
+				}
+				return statusText(`Cleared ${count} finished jobs.`);
+			}
+			const pageSnapshot = (entry: Snapshot, offset: number, snapshot: string) => {
+				const { bytes, start } = entry;
+				const position = offset - start;
+				if (!Number.isSafeInteger(offset) || position < 0 || position > bytes.length || (position < bytes.length && (bytes[position] & 0xc0) === 0x80)) {
+					return statusText("Invalid UTF-8 byte offset.");
+				}
+				let end = Math.min(position + 4096, bytes.length);
+				while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
+				const nextOffset = end < bytes.length ? start + end : null;
+				if (nextOffset === null && snapshots.has(snapshot)) {
+					// Keep only the last page so a lost response can be retried.
+					snapshots.set(snapshot, { ...entry, bytes: Buffer.from(bytes.subarray(position, end)), start: offset });
+				}
+				return statusText(JSON.stringify({ chunk: bytes.subarray(position, end).toString("utf8"), nextOffset, snapshot }));
+			};
+			if (params.snapshot) {
+				const entry = snapshots.get(params.snapshot);
+				if (!entry) return statusText("Unknown or expired snapshot. Restart with offset: 0.");
+				if ((params.id !== undefined && params.id !== entry.jobId) ||
+					(params.taskIndex !== undefined && params.taskIndex !== entry.taskIndex)) {
+					return statusText("Snapshot does not match the requested job or subtask.");
+				}
+				return pageSnapshot(entry, params.offset!, params.snapshot);
+			}
+			const respond = (details: unknown, summary: unknown = details) => {
+				if (params.offset === undefined) {
+					return statusText(JSON.stringify(summary), summary);
+				}
+				const json = JSON.stringify(details);
+				if (Buffer.byteLength(json) > SNAPSHOT_BUDGET) {
+					return statusText("Snapshot exceeds the 8 MiB limit. Request a smaller scope (job or subtask), or omit offset for a summary.");
+				}
+				const bytes = Buffer.from(json, "utf8");
+				const snapshot = randomUUID();
+				const entry = { bytes, start: 0, jobId: params.id, taskIndex: params.taskIndex };
+				if (bytes.length > 4096) {
+					let total = bytes.length;
+					for (const cached of snapshots.values()) total += cached.bytes.length;
+					for (const [token, cached] of snapshots) {
+						if (snapshots.size < 32 && total <= SNAPSHOT_BUDGET) break;
+						snapshots.delete(token);
+						total -= cached.bytes.length;
+					}
+					snapshots.set(snapshot, entry);
+				}
+				return pageSnapshot(entry, params.offset, snapshot);
+			};
+			if (!params.id) {
+				if (params.offset !== undefined) {
+					return respond([...jobs].map(([id, job]) => ({
+						id, status: job.status, results: job.details.results.map(({ agent, status, step }) => ({ agent, status, step })),
+					})));
+				}
+				const newest = [...jobs].reverse();
+				const visible = [
+					...newest.filter(([, job]) => job.status === "running").slice(0, 10),
+					...newest.filter(([, job]) => job.status !== "running").slice(0, 5),
+				];
+				const summary: unknown[] = visible.map(([id, job]) => ({ id, status: job.status, conclusion: conclusion(job) }));
+				if (jobs.size > visible.length) summary.push({ remaining: jobs.size - visible.length, hint: "Use offset: 0 for full history" });
+				return respond(summary);
+			}
+			const job = jobs.get(params.id);
+			if (!job) return statusText(`Unknown job: ${params.id}`);
+			if (params.cancel && job.status === "running") job.controller.abort();
+			if (params.taskIndex !== undefined) {
+				if (!Number.isSafeInteger(params.taskIndex) || params.taskIndex < 0 || params.taskIndex >= job.details.results.length) {
+					return statusText("Invalid subtask index.");
+				}
+				const result = job.details.results[params.taskIndex];
+				return respond(result, { agent: concise(result.agent), status: result.status, conclusion: concise(isFailedResult(result) ? getFailureSummary(result) : getFinalOutput(result.messages) || (result.status === "completed" ? "(no output)" : "In progress")) });
+			}
+			const details = { id: params.id, status: job.status, cancelRequested: job.controller.signal.aborted, output: job.output, ...job.details };
+			const children = job.details.results.length > 1
+				? job.details.results.map((child) => ({ agent: short(child.agent, 40), task: short(child.task, 80), status: child.status, action: lastAction(child.messages) }))
+				: undefined;
+			return respond(details, { id: params.id, status: job.status, cancelRequested: job.controller.signal.aborted, conclusion: conclusion(job), ...(children && { children }) });
+		},
+	});
+
+	// Tool execute results cannot set runtime error state directly, so patch it through the result hook.
+	pi.on("tool_result", (event) => {
+		if (event.toolName !== "subagent") return;
+		const details = event.details as SubagentDetails | undefined;
+		if (details?.isError) return { isError: true };
+	});
+
+	pi.registerTool({
+		name: "subagent",
+		label: "Subagent",
+		description: [
+			"Delegate tasks to specialized subagents with isolated context.",
+			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
+			`Default agent scope is "user" (from ${path.join(getAgentDir(), "agents")}).`,
+			`To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
+		].join(" "),
+		parameters: SubagentParams,
+
+		async execute(_toolCallId, params, signal, onUpdate, ctx) {
+			const generation = sessionGeneration;
+			const agentScope: AgentScope = params.agentScope ?? "user";
+			const dispatchDefaults: DispatchDefaults = {
+				model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
+				thinkingLevel: ctx.thinkingLevel,
+			};
+			const discovery = discoverAgents(ctx.cwd, agentScope);
+			const agents = discovery.agents;
+			const confirmProjectAgents = params.confirmProjectAgents ?? true;
+
+			const validItems = (items: unknown) => Array.isArray(items) && items.every((item) =>
+				item && typeof item.agent === "string" && item.agent && typeof item.task === "string" && item.task &&
+				(item.cwd === undefined || typeof item.cwd === "string"),
+			);
+			const invalidItems = (params.chain !== undefined && !validItems(params.chain)) || (params.tasks !== undefined && !validItems(params.tasks));
+			const hasChain = Array.isArray(params.chain) && params.chain.length > 0;
+			const hasTasks = Array.isArray(params.tasks) && params.tasks.length > 0;
+			const hasSingle = Boolean(params.agent && params.task);
+			const modeCount = Number(hasChain) + Number(hasTasks) + Number(hasSingle);
+
+			const makeDetails =
+				(mode: "single" | "parallel" | "chain", forceError = false) =>
+				(results: SingleResult[]): SubagentDetails => ({
+					mode,
+					results,
+					isError: forceError || results.some(isFailedResult),
+				});
+
+			if (invalidItems || modeCount !== 1 || (hasSingle && (typeof params.agent !== "string" || typeof params.task !== "string")) || (!hasSingle && (params.agent !== undefined || params.task !== undefined)) || (params.cwd !== undefined && typeof params.cwd !== "string")) {
+				const available = agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
+				return {
+					content: [
+						{
+							type: "text",
+							text: `Invalid parameters. Provide exactly one mode.\nAvailable agents: ${available}`,
+						},
+					],
+					details: makeDetails("single", true)([]),
+				};
+			}
+
+			const resolvedChain = (params.chain ?? []).map((step) =>
+				resolveAgent(ctx.cwd, agentScope, step.agent, step.cwd),
+			);
+			const resolvedTasks = (params.tasks ?? []).map((task) =>
+				resolveAgent(ctx.cwd, agentScope, task.agent, task.cwd),
+			);
+			const resolvedSingle = params.agent ? resolveAgent(ctx.cwd, agentScope, params.agent, params.cwd) : undefined;
+
+			if ((agentScope === "project" || agentScope === "both") && confirmProjectAgents) {
+				let selectedAgents: ResolvedAgent[] = [];
+				if (hasChain) selectedAgents = resolvedChain;
+				else if (hasTasks) selectedAgents = resolvedTasks;
+				else if (resolvedSingle) selectedAgents = [resolvedSingle];
+				const projectAgentsByPath = new Map<string, AgentConfig>();
+				for (const resolved of selectedAgents) {
+					if (resolved.agent?.source === "project") {
+						projectAgentsByPath.set(resolved.agent.filePath, resolved.agent);
+					}
+				}
+
+				const trustedProjectAgentsDir =
+					ctx.isProjectTrusted?.() && discovery.projectAgentsDir
+						? fs.realpathSync(discovery.projectAgentsDir)
+						: undefined;
+				const projectAgentsRequested = Array.from(projectAgentsByPath.values()).filter(
+					(agent) =>
+						!trustedProjectAgentsDir || fs.realpathSync(path.dirname(agent.filePath)) !== trustedProjectAgentsDir,
+				);
+				if (projectAgentsRequested.length > 0) {
+					if (!ctx.hasUI) return {
+						content: [{ type: "text", text: "Project-local agents require confirmation; no UI is available. Set confirmProjectAgents: false to explicitly bypass confirmation." }],
+						details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single", true)([]),
+					};
+					const sources = projectAgentsRequested.map((agent) => `- ${agent.name}: ${agent.filePath}`).join("\n");
+					const ok = await ctx.ui.confirm(
+						"Run project-local agents?",
+						`Sources:\n${sources}\n\nProject agents are repo-controlled. Only continue for trusted repositories.`,
+					);
+					if (!ok) {
+						return {
+							content: [{ type: "text", text: "Canceled: project-local agents not approved." }],
+							details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single")([]),
+						};
+					}
+				}
+			}
+
+			if (generation !== sessionGeneration) return { content: [{ type: "text", text: "Canceled: session ended before dispatch." }], details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single", true)([]) };
+
+			if (params.tasks && params.tasks.length > MAX_PARALLEL_TASKS) {
+				return {
+					content: [{ type: "text", text: `Too many parallel tasks (${params.tasks.length}). Max is ${MAX_PARALLEL_TASKS}.` }],
+					details: makeDetails("parallel", true)([]),
+				};
+			}
+
+			const run = async (signal: AbortSignal | undefined, onUpdate: OnUpdateCallback | undefined): Promise<AgentToolResult<SubagentDetails>> => {
+				if (params.chain && params.chain.length > 0) {
+					const results: SingleResult[] = [];
+					let previousOutput = "";
+
+					for (let i = 0; i < params.chain.length; i++) {
+						const step = params.chain[i];
+						const taskWithContext = step.task.replace(/\{previous\}/g, () => previousOutput);
+
+						// Create update callback that includes all previous results
+						const chainUpdate: OnUpdateCallback | undefined = onUpdate
+							? (partial) => {
+									// Combine completed results with current streaming result
+									const currentResult = partial.details?.results[0];
+									if (currentResult) {
+										const allResults = [...results, currentResult];
+										onUpdate({
+											content: partial.content,
+											details: makeDetails("chain")(allResults),
+										});
+									}
+								}
+							: undefined;
+
+						const result = await runSingleAgent(
+							dispatchDefaults,
+							resolvedChain[i],
+							step.agent,
+							taskWithContext,
+							i + 1,
+							signal,
+							chainUpdate,
+							makeDetails("chain"),
+						);
+						results.push(result);
+
+						const isError = isFailedResult(result);
+						if (isError) {
+							const errorMsg = getResultOutput(result);
+							return {
+								content: [
+									{
+										type: "text",
+										text: truncateModelOutput(`Chain stopped at step ${i + 1} (${step.agent}): ${errorMsg}`),
+									},
+								],
+								details: makeDetails("chain")(results),
+							};
+						}
+						previousOutput = getFinalOutput(result.messages);
+					}
+					return {
+						content: [
+							{
+								type: "text",
+								text: truncateModelOutput(getFinalOutput(results[results.length - 1].messages) || "(no output)"),
+							},
+						],
+						details: makeDetails("chain")(results),
+					};
+				}
+
+				if (params.tasks && params.tasks.length > 0) {
+					// Track all results for streaming updates
+					const allResults: SingleResult[] = new Array(params.tasks.length);
+
+					// Initialize placeholder results
+					for (let i = 0; i < params.tasks.length; i++) {
+						allResults[i] = {
+							agent: params.tasks[i].agent,
+							agentSource: "unknown",
+							task: params.tasks[i].task,
+							status: "pending",
+							exitCode: null,
+							messages: [],
+							stderr: "",
+							usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, contextTokens: 0, turns: 0 },
+						};
+					}
+
+					const emitParallelUpdate = () => {
+						if (onUpdate) {
+							const running = allResults.filter((result) => result.status === "running").length;
+							const pending = allResults.filter((result) => result.status === "pending").length;
+							const done = allResults.length - running - pending;
+							onUpdate({
+								content: [
+									{
+										type: "text",
+										text: `Parallel: ${done}/${allResults.length} done, ${running} running, ${pending} pending...`,
+									},
+								],
+								details: makeDetails("parallel")([...allResults]),
+							});
+						}
+					};
+
+					const results = await mapWithConcurrencyLimit(params.tasks, MAX_CONCURRENCY, async (t, index, workerSignal) => {
+						const result = await runSingleAgent(
+							dispatchDefaults,
+							resolvedTasks[index],
+							t.agent,
+							t.task,
+							undefined,
+							signal ? AbortSignal.any([signal, workerSignal]) : workerSignal,
+							// Per-task update callback
+							(partial) => {
+								if (partial.details?.results[0]) {
+									allResults[index] = partial.details.results[0];
+									emitParallelUpdate();
+								}
+							},
+							makeDetails("parallel"),
+						);
+						allResults[index] = result;
+						emitParallelUpdate();
+						return result;
+					});
+
+					const successCount = results.filter((r) => !isFailedResult(r)).length;
+					const summaries = results.map((r) => {
+						const output = truncateParallelOutput(getResultOutput(r));
+						const status =
+							isFailedResult(r) && r.stopReason && r.stopReason !== "end"
+								? `${r.status} (${r.stopReason})`
+								: r.status;
+						return `### [${r.agent}] ${status}\n\n${output}`;
+					});
+					return {
+						content: [
+							{
+								type: "text",
+								text: truncateModelOutput(`Parallel: ${successCount}/${results.length} succeeded\n\n${summaries.join("\n\n---\n\n")}`),
+							},
+						],
+						details: makeDetails("parallel")(results),
+					};
+				}
+
+				if (params.agent && params.task && resolvedSingle) {
+					const result = await runSingleAgent(
+						dispatchDefaults,
+						resolvedSingle,
+						params.agent,
+						params.task,
+						undefined,
+						signal,
+						onUpdate,
+						makeDetails("single"),
+					);
+					const isError = isFailedResult(result);
+					if (isError) {
+						const errorMsg = getResultOutput(result);
+						return {
+							content: [
+								{
+									type: "text",
+									text: truncateModelOutput(`Agent ${result.stopReason || result.status}: ${errorMsg}`),
+								},
+							],
+							details: makeDetails("single")([result]),
+						};
+					}
+					return {
+						content: [
+							{
+								type: "text",
+								text: truncateModelOutput(getFinalOutput(result.messages) || "(no output)"),
+							},
+						],
+						details: makeDetails("single")([result]),
+					};
+				}
+
+				const available = agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
+				return {
+					content: [{ type: "text", text: `Invalid parameters. Available agents: ${available}` }],
+					details: makeDetails("single", true)([]),
+				};
+			};
+
+			if (!params.background) {
+				const id = randomUUID();
+				const items = hasChain ? params.chain! : hasTasks ? params.tasks! : [{ agent: params.agent!, task: params.task! }];
+				const children = items.map((item, i) => ({ ...createUnstartedResult(item.agent, item.task, hasChain ? i + 1 : undefined, "aborted"), status: "pending" as ChildStatus }));
+				tasksView.update(id, children);
+				try {
+					return await run(signal, (partial) => {
+						partial.details?.results.forEach((child, i) => { children[i] = child; });
+						if (generation === sessionGeneration) tasksView.update(id, children);
+						onUpdate?.(partial);
+					});
+				} finally {
+					tasksView.delete(id);
+				}
+			}
+			if (!ctx.hasUI) return { content: [{ type: "text", text: "Background subagents require a UI-capable session; use foreground execution instead." }], details: makeDetails("single", true)([]) };
+			if (signal?.aborted) return { content: [{ type: "text", text: "Canceled before dispatch." }], details: makeDetails("single", true)([]) };
+			const id = randomUUID();
+			const mode = hasChain ? "chain" : hasTasks ? "parallel" : "single";
+			const items = hasChain ? params.chain! : hasTasks ? params.tasks! : [{ agent: params.agent!, task: params.task! }];
+			const job = {
+				controller: new AbortController(),
+				status: "running" as "running" | "completed" | "failed" | "aborted",
+				details: makeDetails(mode)(items.map((item, i) => ({
+					...createUnstartedResult(item.agent, item.task, hasChain ? i + 1 : undefined, "aborted"),
+					status: "pending" as const,
+				}))),
+				output: undefined as string | undefined,
+				completion: undefined as Promise<void> | undefined,
+			};
+			jobs.set(id, job);
+			tasksView.update(id, job.details.results);
+			job.completion = run(job.controller.signal, (partial) => {
+				if (!partial.details) return;
+				if (mode === "chain") {
+					for (let i = 0; i < partial.details.results.length; i++) job.details.results[i] = partial.details.results[i];
+				} else job.details = partial.details;
+				if (jobs.get(id) === job) tasksView.update(id, job.details.results);
+			}).then((result) => {
+				if (mode === "chain") {
+					for (let i = 0; i < result.details.results.length; i++) job.details.results[i] = result.details.results[i];
+					job.details.isError = result.details.isError;
+					for (const pending of job.details.results.slice(result.details.results.length)) {
+						pending.status = "aborted";
+						pending.errorMessage = "Chain stopped before this step";
+					}
+				} else job.details = result.details;
+				job.output = result.content.map((part) => part.type === "text" ? part.text : "").join("\n");
+				job.status = job.controller.signal.aborted || result.details.results.some((item) => item.status === "aborted")
+					? "aborted" : result.details.isError ? "failed" : "completed";
+			}).catch((error) => {
+				job.status = job.controller.signal.aborted ? "aborted" : "failed";
+				job.output = String(error);
+				job.details.isError = true;
+				for (const result of job.details.results) {
+					if (result.status === "pending" || result.status === "running") {
+						result.status = job.status;
+						result.errorMessage = job.output;
+					}
+				}
+			}).finally(() => {
+				if (jobs.get(id) !== job) return;
+				// Move to the end in completion order, not dispatch order.
+				jobs.delete(id);
+				jobs.set(id, job);
+				tasksView.update(id, job.details.results);
+				const evicted = retainFinished(id, job.details, job.output ?? "");
+				if (ctx.hasUI) {
+					notifications.push(`Subagent ${id}: ${job.status} — ${conclusion(job)}`);
+					if (evicted.length) notifications.push(`History limit: released results for ${evicted.join(", ")}.`);
+					if (!notificationTimer) notificationTimer = setTimeout(() => {
+						notificationTimer = undefined;
+						pi.sendMessage({
+							customType: "subagent-completion",
+							content: notifications.splice(0).join("\n"),
+							display: true,
+						}, { triggerTurn: true, deliverAs: "followUp" });
+					}, 100);
+				}
+			});
+			return { content: [{ type: "text", text: `Background subagent job: ${id}` }], details: makeDetails(mode)([]) };
+		},
+
+		renderCall(args, theme, _context) {
+			const scope: AgentScope = args.agentScope ?? "user";
+			if (args.chain && args.chain.length > 0) {
+				let text =
+					theme.fg("toolTitle", theme.bold("subagent ")) +
+					theme.fg("accent", `chain (${args.chain.length} steps)`) +
+					theme.fg("muted", ` [${scope}]`);
+				for (let i = 0; i < Math.min(args.chain.length, 3); i++) {
+					const step = args.chain[i];
+					// Clean up {previous} placeholder for display
+					const cleanTask = step.task.replace(/\{previous\}/g, "").trim();
+					const preview = cleanTask.length > 40 ? `${cleanTask.slice(0, 40)}...` : cleanTask;
+					text +=
+						"\n  " +
+						theme.fg("muted", `${i + 1}.`) +
+						" " +
+						theme.fg("accent", step.agent) +
+						theme.fg("dim", ` ${preview}`);
+				}
+				if (args.chain.length > 3) text += `\n  ${theme.fg("muted", `... +${args.chain.length - 3} more`)}`;
+				return new Text(text, 0, 0);
+			}
+			if (args.tasks && args.tasks.length > 0) {
+				let text =
+					theme.fg("toolTitle", theme.bold("subagent ")) +
+					theme.fg("accent", `parallel (${args.tasks.length} tasks)`) +
+					theme.fg("muted", ` [${scope}]`);
+				for (const t of args.tasks.slice(0, 3)) {
+					const preview = t.task.length > 40 ? `${t.task.slice(0, 40)}...` : t.task;
+					text += `\n  ${theme.fg("accent", t.agent)}${theme.fg("dim", ` ${preview}`)}`;
+				}
+				if (args.tasks.length > 3) text += `\n  ${theme.fg("muted", `... +${args.tasks.length - 3} more`)}`;
+				return new Text(text, 0, 0);
+			}
+			const agentName = args.agent || "...";
+			const preview = args.task ? (args.task.length > 60 ? `${args.task.slice(0, 60)}...` : args.task) : "...";
+			let text =
+				theme.fg("toolTitle", theme.bold("subagent ")) +
+				theme.fg("accent", agentName) +
+				theme.fg("muted", ` [${scope}]`);
+			text += `\n  ${theme.fg("dim", preview)}`;
+			return new Text(text, 0, 0);
+		},
+
+		renderResult(result, { expanded }, theme, _context) {
+			const details = result.details as SubagentDetails | undefined;
+			if (!details || details.results.length === 0) {
+				const text = result.content[0];
+				return new Text(text?.type === "text" ? text.text : "(no output)", 0, 0);
+			}
+
+			const mdTheme = getMarkdownTheme();
+
+			const renderDisplayItems = (items: DisplayItem[], limit?: number) => {
+				const toShow = limit ? items.slice(-limit) : items;
+				const skipped = limit && items.length > limit ? items.length - limit : 0;
+				let text = "";
+				if (skipped > 0) text += theme.fg("muted", `... ${skipped} earlier items\n`);
+				for (const item of toShow) {
+					if (item.type === "text") {
+						const preview = expanded ? item.text : item.text.split("\n").slice(0, 3).join("\n");
+						text += `${theme.fg("toolOutput", preview)}\n`;
+					} else {
+						text += `${theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme))}\n`;
+					}
+				}
+				return text.trimEnd();
+			};
+
+			const resultIcon = (child: SingleResult): string => {
+				if (child.status === "pending" || child.status === "running") {
+					return theme.fg("warning", "⏳");
+				}
+				if (isFailedResult(child)) return theme.fg("error", "✗");
+				return theme.fg("success", "✓");
+			};
+
+			if (details.mode === "single" && details.results.length === 1) {
+				const r = details.results[0];
+				const isError = isFailedResult(r);
+				const isRunning = r.status === "pending" || r.status === "running";
+				const icon = resultIcon(r);
+				const displayItems = getDisplayItems(r.messages);
+				const finalOutput = getFinalOutput(r.messages);
+
+				if (expanded) {
+					const container = new Container();
+					let header = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
+					if (isRunning) header += ` ${theme.fg("warning", `[${r.status}]`)}`;
+					else if (isError) header += ` ${theme.fg("error", `[${r.stopReason ?? r.status}]`)}`;
+					container.addChild(new Text(header, 0, 0));
+					if (isError && r.errorMessage)
+						container.addChild(new Text(theme.fg("error", `Error: ${r.errorMessage}`), 0, 0));
+					if (r.terminationSignal)
+						container.addChild(new Text(theme.fg("error", `Signal: ${r.terminationSignal}`), 0, 0));
+					if (r.stderr.trim()) container.addChild(new Text(theme.fg("error", `stderr: ${r.stderr.trim()}`), 0, 0));
+					container.addChild(new Spacer(1));
+					container.addChild(new Text(theme.fg("muted", "─── Task ───"), 0, 0));
+					container.addChild(new Text(theme.fg("dim", r.task), 0, 0));
+					container.addChild(new Spacer(1));
+					container.addChild(new Text(theme.fg("muted", "─── Output ───"), 0, 0));
+					if (displayItems.length === 0 && !finalOutput) {
+						container.addChild(new Text(theme.fg("muted", "(no output)"), 0, 0));
+					} else {
+						for (const item of displayItems) {
+							if (item.type === "toolCall")
+								container.addChild(
+									new Text(
+										theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme)),
+										0,
+										0,
+									),
+								);
+						}
+						if (finalOutput) {
+							container.addChild(new Spacer(1));
+							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
+						}
+					}
+					const usageStr = formatUsageStats(r.usage, r.model);
+					if (usageStr) {
+						container.addChild(new Spacer(1));
+						container.addChild(new Text(theme.fg("dim", usageStr), 0, 0));
+					}
+					return container;
+				}
+
+				let text = `${icon} ${theme.fg("toolTitle", theme.bold(r.agent))}${theme.fg("muted", ` (${r.agentSource})`)}`;
+				if (isRunning) text += ` ${theme.fg("warning", `[${r.status}]`)}`;
+				else if (isError) text += ` ${theme.fg("error", `[${r.stopReason ?? r.status}]`)}`;
+				if (isError && r.errorMessage) text += `\n${theme.fg("error", `Error: ${r.errorMessage}`)}`;
+				else if (displayItems.length === 0) text += `\n${theme.fg("muted", "(no output)")}`;
+				else {
+					text += `\n${renderDisplayItems(displayItems, COLLAPSED_ITEM_COUNT)}`;
+					if (displayItems.length > COLLAPSED_ITEM_COUNT) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+				}
+				const usageStr = formatUsageStats(r.usage, r.model);
+				if (usageStr) text += `\n${theme.fg("dim", usageStr)}`;
+				return new Text(text, 0, 0);
+			}
+
+			const aggregateUsage = (results: SingleResult[]): UsageStats => {
+				const total: UsageStats = {
+					input: 0,
+					output: 0,
+					cacheRead: 0,
+					cacheWrite: 0,
+					cost: 0,
+					contextTokens: 0,
+					turns: 0,
+				};
+				for (const result of results) {
+					total.input += result.usage.input;
+					total.output += result.usage.output;
+					total.cacheRead += result.usage.cacheRead;
+					total.cacheWrite += result.usage.cacheWrite;
+					total.cost += result.usage.cost;
+					total.turns += result.usage.turns;
+				}
+				return total;
+			};
+
+			if (details.mode === "chain") {
+				const successCount = details.results.filter((result) => result.status === "completed").length;
+				const hasActive = details.results.some(
+					(result) => result.status === "pending" || result.status === "running",
+				);
+				let icon = theme.fg("error", "✗");
+				if (hasActive) icon = theme.fg("warning", "⏳");
+				else if (successCount === details.results.length) icon = theme.fg("success", "✓");
+
+				if (expanded) {
+					const container = new Container();
+					container.addChild(
+						new Text(
+							icon +
+								" " +
+								theme.fg("toolTitle", theme.bold("chain ")) +
+								theme.fg("accent", `${successCount}/${details.results.length} steps`),
+							0,
+							0,
+						),
+					);
+
+					for (const r of details.results) {
+						const rIcon = resultIcon(r);
+						const displayItems = getDisplayItems(r.messages);
+						const finalOutput = getFinalOutput(r.messages);
+
+						container.addChild(new Spacer(1));
+						container.addChild(
+							new Text(
+								`${theme.fg("muted", `─── Step ${r.step}: `) + theme.fg("accent", r.agent)} ${rIcon}`,
+								0,
+								0,
+							),
+						);
+						container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", r.task), 0, 0));
+						if (isFailedResult(r) && r.errorMessage)
+							container.addChild(new Text(theme.fg("error", `Error: ${r.errorMessage}`), 0, 0));
+						if (r.terminationSignal)
+							container.addChild(new Text(theme.fg("error", `Signal: ${r.terminationSignal}`), 0, 0));
+						if (r.stderr.trim())
+							container.addChild(new Text(theme.fg("error", `stderr: ${r.stderr.trim()}`), 0, 0));
+
+						// Show tool calls
+						for (const item of displayItems) {
+							if (item.type === "toolCall") {
+								container.addChild(
+									new Text(
+										theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme)),
+										0,
+										0,
+									),
+								);
+							}
+						}
+
+						// Show final output as markdown
+						if (finalOutput) {
+							container.addChild(new Spacer(1));
+							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
+						}
+
+						const stepUsage = formatUsageStats(r.usage, r.model);
+						if (stepUsage) container.addChild(new Text(theme.fg("dim", stepUsage), 0, 0));
+					}
+
+					const usageStr = formatUsageStats(aggregateUsage(details.results));
+					if (usageStr) {
+						container.addChild(new Spacer(1));
+						container.addChild(new Text(theme.fg("dim", `Total: ${usageStr}`), 0, 0));
+					}
+					return container;
+				}
+
+				// Collapsed view
+				let text =
+					icon +
+					" " +
+					theme.fg("toolTitle", theme.bold("chain ")) +
+					theme.fg("accent", `${successCount}/${details.results.length} steps`);
+				for (const r of details.results) {
+					const rIcon = resultIcon(r);
+					const displayItems = getDisplayItems(r.messages);
+					text += `\n\n${theme.fg("muted", `─── Step ${r.step}: `)}${theme.fg("accent", r.agent)} ${rIcon}`;
+					if (displayItems.length === 0) {
+						const failed = isFailedResult(r);
+						const summary = failed ? getFailureSummary(r) : "(no output)";
+						text += `\n${theme.fg(failed ? "error" : "muted", summary)}`;
+					} else {
+						text += `\n${renderDisplayItems(displayItems, 5)}`;
+					}
+				}
+				const usageStr = formatUsageStats(aggregateUsage(details.results));
+				if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
+				text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+				return new Text(text, 0, 0);
+			}
+
+			if (details.mode === "parallel") {
+				const running = details.results.filter((result) => result.status === "running").length;
+				const pending = details.results.filter((result) => result.status === "pending").length;
+				const successCount = details.results.filter((result) => result.status === "completed").length;
+				const failCount = details.results.filter(isFailedResult).length;
+				const isRunning = running > 0 || pending > 0;
+				let icon = theme.fg("success", "✓");
+				if (isRunning) icon = theme.fg("warning", "⏳");
+				else if (failCount > 0) icon = theme.fg("warning", "◐");
+				const status = isRunning
+					? `${successCount + failCount}/${details.results.length} done, ${running} running, ${pending} pending`
+					: `${successCount}/${details.results.length} tasks`;
+
+				if (expanded && !isRunning) {
+					const container = new Container();
+					container.addChild(
+						new Text(
+							`${icon} ${theme.fg("toolTitle", theme.bold("parallel "))}${theme.fg("accent", status)}`,
+							0,
+							0,
+						),
+					);
+
+					for (const r of details.results) {
+						const rIcon = resultIcon(r);
+						const displayItems = getDisplayItems(r.messages);
+						const finalOutput = getFinalOutput(r.messages);
+
+						container.addChild(new Spacer(1));
+						container.addChild(
+							new Text(`${theme.fg("muted", "─── ") + theme.fg("accent", r.agent)} ${rIcon}`, 0, 0),
+						);
+						container.addChild(new Text(theme.fg("muted", "Task: ") + theme.fg("dim", r.task), 0, 0));
+						if (isFailedResult(r) && r.errorMessage)
+							container.addChild(new Text(theme.fg("error", `Error: ${r.errorMessage}`), 0, 0));
+						if (r.terminationSignal)
+							container.addChild(new Text(theme.fg("error", `Signal: ${r.terminationSignal}`), 0, 0));
+						if (r.stderr.trim())
+							container.addChild(new Text(theme.fg("error", `stderr: ${r.stderr.trim()}`), 0, 0));
+
+						// Show tool calls
+						for (const item of displayItems) {
+							if (item.type === "toolCall") {
+								container.addChild(
+									new Text(
+										theme.fg("muted", "→ ") + formatToolCall(item.name, item.args, theme.fg.bind(theme)),
+										0,
+										0,
+									),
+								);
+							}
+						}
+
+						// Show final output as markdown
+						if (finalOutput) {
+							container.addChild(new Spacer(1));
+							container.addChild(new Markdown(finalOutput.trim(), 0, 0, mdTheme));
+						}
+
+						const taskUsage = formatUsageStats(r.usage, r.model);
+						if (taskUsage) container.addChild(new Text(theme.fg("dim", taskUsage), 0, 0));
+					}
+
+					const usageStr = formatUsageStats(aggregateUsage(details.results));
+					if (usageStr) {
+						container.addChild(new Spacer(1));
+						container.addChild(new Text(theme.fg("dim", `Total: ${usageStr}`), 0, 0));
+					}
+					return container;
+				}
+
+				// Collapsed view (or still running)
+				let text = `${icon} ${theme.fg("toolTitle", theme.bold("parallel "))}${theme.fg("accent", status)}`;
+				for (const r of details.results) {
+					const rIcon = resultIcon(r);
+					const displayItems = getDisplayItems(r.messages);
+					text += `\n\n${theme.fg("muted", "─── ")}${theme.fg("accent", r.agent)} ${rIcon}`;
+					if (displayItems.length === 0) {
+						const failed = isFailedResult(r);
+						let summary = "(no output)";
+						if (r.status === "pending") summary = "(pending...)";
+						else if (r.status === "running") summary = "(running...)";
+						else if (failed) summary = getFailureSummary(r);
+						text += `\n${theme.fg(failed ? "error" : "muted", summary)}`;
+					} else {
+						text += `\n${renderDisplayItems(displayItems, 5)}`;
+					}
+				}
+				if (!isRunning) {
+					const usageStr = formatUsageStats(aggregateUsage(details.results));
+					if (usageStr) text += `\n\n${theme.fg("dim", `Total: ${usageStr}`)}`;
+				}
+				if (!expanded) text += `\n${theme.fg("muted", "(Ctrl+O to expand)")}`;
+				return new Text(text, 0, 0);
+			}
+
+			const text = result.content[0];
+			return new Text(text?.type === "text" ? text.text : "(no output)", 0, 0);
+		},
+	});
+}
