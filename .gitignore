@@ -5,6 +5,8 @@ git
 sessions
 session-backups
 
+node_modules
+apps
 *.png
 *agent*
 *cache*
@@ -43,9 +45,12 @@ apps
 *antigravity*
 auto-model
 
-# Track only the standalone subagent package under apps.
+# Track standalone Pi packages under apps.
 !apps/
 apps/*
 !apps/pi-subagents-lite/
 !apps/pi-subagents-lite/**
 apps/pi-subagents-lite/**/node_modules/
+!apps/pi-review/
+!apps/pi-review/**
+apps/pi-review/**/node_modules/

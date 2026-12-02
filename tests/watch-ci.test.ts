@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import watchCI from "../extensions/watch-ci";
+import { SUBMIT_EVENT, type Submission } from "../apps/pi-review/src/ci.js";
 
 const sha = "a".repeat(40);
 const url = "https://github.com/acme/project/actions/runs/42";
@@ -27,8 +28,10 @@ function harness() {
     },
   } as unknown as ExtensionContext;
   let command!: (args: string) => Promise<void>;
+  let submit!: (submission: Submission) => void;
   let query: ((sha: string) => Promise<{ code: number; stdout?: string; stderr?: string } | void>) | undefined;
   watchCI({
+    events: { on(name: string, listener: typeof submit) { expect(name).toBe(SUBMIT_EVENT); submit = listener; } },
     on(name: string, handler: (event: unknown, ctx: ExtensionContext) => void | Promise<void>) {
       handlers.set(name, () => handler({}, ctx));
     },
@@ -50,7 +53,7 @@ function harness() {
       messages.push({ content, wake: triggerTurn });
     },
   } as unknown as ExtensionAPI, 1);
-  return { state, messages, warnings, command, handlers, defer: (fn: NonNullable<typeof query>) => { query = fn; } };
+  return { state, messages, warnings, command, handlers, submit, defer: (fn: NonNullable<typeof query>) => { query = fn; } };
 }
 
 test("automatically watches a new push once, without watching the starting commit", async () => {
@@ -88,6 +91,27 @@ test("failure resumes the agent only if it is still on the watched commit", asyn
     expect(h.messages[0]?.content).toContain(url);
     if (!moved) expect(h.messages[0]?.content).toContain("不要自动提交或推送");
     h.handlers.get("session_shutdown")!();
+  }
+});
+
+test("watch-ci pins the submitted SHA and reports without editing", async () => {
+  for (const pushed of [false, true]) {
+    const h = harness();
+    try {
+      await h.handlers.get("session_start")!();
+      const submitted = "b".repeat(40);
+      h.defer(async commit => { expect(commit).toBe(submitted); return reply(run(42, "failure")); });
+      if (pushed) h.submit({ sha: submitted, repo: "acme/project" });
+      else {
+        h.submit({ sha: submitted });
+        await flush();
+        expect(h.state.calls).toBe(0);
+        h.state.head = h.state.pushed = submitted;
+        h.handlers.get("agent_settled")!();
+      }
+      await until(() => h.messages.length === 1);
+      expect(h.messages[0]).toEqual({ content: `CI 失败：acme/project@bbbbbbb\n${url}`, wake: false });
+    } finally { h.handlers.get("session_shutdown")!(); }
   }
 });
 

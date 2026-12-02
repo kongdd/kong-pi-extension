@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runWorkflow as run, type SubagentResult } from "../workflow.js";
+import { runWorkflow as run, type SubagentResult } from "../src/workflow.js";
 
 const snapshot = async () => "snapshot";
 const runWorkflow = (task: string, call: Parameters<typeof run>[1], signal?: AbortSignal) =>
@@ -95,6 +95,22 @@ describe("review workflow", () => {
     expect((await runWorkflow("again", async () => result("REVIEW_VERDICT: PASS"))).status).toBe("pass");
   });
 
+  test("reuses the validated fix snapshot and checks it again after review", async () => {
+    for (const changed of [false, true]) {
+      let snapshots = 0;
+      let reviews = 0;
+      const outcome = run("review", async (agent) => {
+        if (agent === "implement") return result("fixed", agent);
+        if (++reviews === 1) return result("REVIEW_VERDICT: FIX");
+        expect(snapshots).toBe(3);
+        return result("REVIEW_VERDICT: PASS");
+      }, undefined, async () => ++snapshots <= 3 ? "before" : changed ? "unreviewed" : "fixed", true, () => "fixed");
+      if (changed) await expect(outcome).rejects.toThrow("Snapshot changed during review");
+      else expect((await outcome).status).toBe("pass");
+      expect(snapshots).toBe(4);
+    }
+  });
+
   test("requires a stable snapshot for review and fix", async () => {
     await expect(run("review", async () => result("REVIEW_VERDICT: PASS"))).rejects.toThrow("snapshot callback");
     for (const changeAt of [2, 3]) {
@@ -131,6 +147,16 @@ describe("review workflow", () => {
     }
     expect((await runWorkflow("review", async () => ({ ...good, isError: false }))).status).toBe("pass");
     expect((await runWorkflow("review", async () => ({ ...good, details: { ...details, results: [{ ...child, stopReason: undefined }] } }))).status).toBe("pass");
+  });
+
+  test("accepts a normal provider stop and reports an unexpected stop reason", async () => {
+    const review = (stopReason: string) => runWorkflow("review", async () => {
+      const reply = result("REVIEW_VERDICT: PASS");
+      reply.details!.results![0].stopReason = stopReason;
+      return reply;
+    });
+    expect((await review("stop")).status).toBe("pass");
+    await expect(review("length")).rejects.toThrow(/reviewer.*stopReason=length/);
   });
 
   test("rejects a mismatched implementer result", async () => {

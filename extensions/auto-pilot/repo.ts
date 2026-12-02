@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
-import { repositorySnapshot } from "../review-workflow/snapshot.js";
-import { snapshotCommit, type CommitSnapshot } from "../review-workflow/commit.js";
+import { snapshotCommit, type CommitSnapshot } from "../../apps/pi-review/src/commit.js";
+import { repositorySnapshot } from "../../apps/pi-review/src/snapshot.js";
 
-export { commitSnapshot } from "../review-workflow/commit.js";
+export { commitSnapshot } from "../../apps/pi-review/src/commit.js";
 
 const MAX_DIFF_BYTES = 2 * 1024 * 1024;
 

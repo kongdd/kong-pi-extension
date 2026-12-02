@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { commitSnapshot, snapshotCommit } from "../commit.js";
+import { commitSnapshot, snapshotCommit } from "../src/commit.js";
 
 function repository(run: (cwd: string, git: (...args: string[]) => string) => void) {
   const cwd = mkdtempSync(join(tmpdir(), "review-commit-test-"));

@@ -1,0 +1,14 @@
+{
+  "name": "pi-review",
+  "version": "0.1.0",
+  "description": "Review, fix, and submit staged changes in Pi",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "files": ["src", "README.md"],
+  "scripts": { "test": "bun test" },
+  "pi": { "extensions": ["./src/index.ts"] },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "typebox": "*"
+  }
+}

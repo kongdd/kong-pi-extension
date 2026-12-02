@@ -7,6 +7,18 @@ function git(cwd: string, args: string[]): Buffer {
   return execFileSync("git", args, { cwd, stdio: ["ignore", "pipe", "pipe"] });
 }
 
+export function addFileSnapshot(add: (value: Buffer | string) => void, file: string) {
+  let stat;
+  try { stat = lstatSync(file); } catch (error: any) {
+    if (error.code === "ENOENT") return add("missing");
+    throw error;
+  }
+  add(String(stat.mode));
+  if (stat.isSymbolicLink()) add(readlinkSync(file));
+  else if (stat.isFile()) add(readFileSync(file));
+  else add("non-file");
+}
+
 export function repositorySnapshot(cwd: string): string {
   const root = git(cwd, ["rev-parse", "--show-toplevel"]).toString().trim();
   const hash = createHash("sha256");
@@ -23,16 +35,7 @@ export function repositorySnapshot(cwd: string): string {
   const paths = git(root, ["ls-files", "--cached", "--others", "--exclude-standard", "--full-name", "-z"]).toString().split("\0").filter(Boolean).sort();
   for (const path of new Set(paths)) {
     add(path);
-    const file = resolve(root, path);
-    let stat;
-    try { stat = lstatSync(file); } catch (error: any) {
-      if (error.code === "ENOENT") { add("missing"); continue; }
-      throw error;
-    }
-    add(String(stat.mode));
-    if (stat.isSymbolicLink()) add(readlinkSync(file));
-    else if (stat.isFile()) add(readFileSync(file));
-    else add("non-file");
+    addFileSnapshot(add, resolve(root, path));
   }
   return hash.digest("hex");
 }

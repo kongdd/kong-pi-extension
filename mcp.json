@@ -1,8 +1,16 @@
 {
   "mcpServers": {
     "codebase-memory-mcp": {
+      "enable": false,
       "command": "~/.local/bin/codebase-memory-mcp",
       "description": "Local codebase knowledge graph: indexing, structural search, call tracing and architecture analysis."
+    },
+    "zvec": {
+      "command": "/opt/homebrew/bin/python3.14",
+      "args": ["/Users/kongdd/.local/share/zvec-mcp/server.py"],
+      "cwd": "/Users/kongdd/.local/share/zvec",
+      "exposure": "direct",
+      "description": "本地 zvec 全文检索，无需 API key。使用本机 python3.14 已安装的 zvec。工具：create_collection、write_texts、search、list_collections。"
     }
   }
 }

@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import extension from "../index.js";
+import extension from "../src/index.js";
 
 test("rejects mismatched staged paths before review", async () => {
   const cwd = mkdtempSync(join(tmpdir(), "review-commit-"));
@@ -18,7 +18,7 @@ test("rejects mismatched staged paths before review", async () => {
     writeFileSync(join(cwd, "file"), "changed");
     git("add", "file");
     let tool: any;
-    extension({ on() {}, registerTool(value: unknown) { tool = value; } } as any);
+    extension({ on() {}, registerCommand() {}, registerTool(value: unknown) { tool = value; } } as any);
     let calls = 0;
     const ctx = { cwd, async executeTool() { calls++; } };
     const result = await tool.execute("id", { task: "review changes", commit: { paths: ["other"], message: "update" } }, undefined, undefined, ctx);
