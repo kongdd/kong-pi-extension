@@ -6,9 +6,8 @@ sessions
 session-backups
 
 node_modules
-apps
 *.png
-*agent*
+# *agent*
 *cache*
 loops.json
 
@@ -41,16 +40,9 @@ skill-manager
 *jev*
 *skills.json*
 *crashes.json*
-apps
 *antigravity*
 auto-model
 
+# apps
 # Track standalone Pi packages under apps.
-!apps/
-apps/*
-!apps/pi-subagents-lite/
-!apps/pi-subagents-lite/**
-apps/pi-subagents-lite/**/node_modules/
-!apps/pi-review/
-!apps/pi-review/**
 apps/pi-review/**/node_modules/

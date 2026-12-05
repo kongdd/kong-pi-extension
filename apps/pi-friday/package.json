@@ -1,0 +1,25 @@
+{
+  "name": "pi-friday",
+  "version": "0.1.3",
+  "description": "Voice playback for Pi.",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/kongdd/pi-friday.ts.git"
+  },
+  "files": ["src"],
+  "optionalDependencies": {
+    "pi-friday-mac": ">=0.1.2",
+    "pi-friday-windows": ">=0.1.2"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "pi": {
+    "extensions": ["./src/friday.ts"]
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "name": "pi-kongdd",
+  "version": "0.1.0",
+  "description": "Personal extensions for Pi coding agent",
+  "type": "module",
+  "keywords": ["pi-package"],
+  "files": ["src/*.ts"],
+  "scripts": {
+    "test": "node --test"
+  },
+  "pi": {
+    "extensions": [
+      "./src/ai-quota-footer.ts",
+      "./src/clipimg.ts",
+      "./src/context-footer.ts",
+      "./src/pi-vscode-context.ts",
+      "./src/rtk.ts",
+      "./src/short.ts",
+      "./src/token-speed.ts"
+    ]
+  },
+  "dependencies": {
+    "@silvia-odwyer/photon-node": "0.3.4"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*"
+  }
+}
