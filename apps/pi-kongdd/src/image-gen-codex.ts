@@ -16,8 +16,7 @@ const PROVIDER = "openai-codex";
 const DEFAULT_BASE_URL = "https://chatgpt.com/backend-api";
 const ORIGINATOR = "codex_cli_rs";
 const CODEX_VERSION = "0.164.0";
-// const MODEL = "gpt-image-2";
-const MODEL = "gpt-image-2.5-sunburst";
+const MODEL = "gpt-image-2.6-sunburst";
 const QUALITY = ["low", "medium", "high", "auto"] as const;
 const SIZE = ["1024x1024", "1536x1024", "1024x1536", "auto"] as const;
 const RETRY_HTTP = new Set([408, 425, 429, 500, 502, 503, 504]);
@@ -173,8 +172,8 @@ export default function codexImageGen(pi: ExtensionAPI) {
   pi.registerTool({
     name: "image_codex",
     label: "Codex Image Generate",
-    description: "gpt-image-2 生图，保存到当前目录。",
-    promptSnippet: "Generate an image from a text prompt via Codex auth (gpt-image-2)",
+    description: `${MODEL} 生图，保存到当前目录。`,
+    promptSnippet: `Generate an image from a text prompt via Codex auth (${MODEL})`,
     parameters: Params,
     async execute(_id, params, signal, onUpdate, ctx) {
       const started = Date.now();
@@ -227,7 +226,7 @@ export default function codexImageGen(pi: ExtensionAPI) {
 
   // 快速生图命令：/codex-image <prompt> [size=.. quality=.. save_to=..]
   pi.registerCommand("image-codex", {
-    description: "快速生图（gpt-image-2），用法 /image-codex <prompt> [size=.. quality=.. save_to=..]",
+    description: `快速生图（${MODEL}），用法 /image-codex <prompt> [size=.. quality=.. save_to=..]`,
     handler: async (args, ctx) => {
       const { prompt, opts } = parseCmdArgs(args.trim(), ["size", "quality", "save_to"]);
       if (!prompt) {

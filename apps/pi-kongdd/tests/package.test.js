@@ -7,7 +7,8 @@ const root = new URL("../", import.meta.url);
 
 test("npm package declares and includes every extension", () => {
   const manifest = JSON.parse(readFileSync(new URL("package.json", root), "utf8"));
-  const sources = readdirSync(new URL("src/", root)).filter((name) => name.endsWith(".ts"));
+  const helpers = ["herdr-inbox.ts", "png.ts", "clip-preview.cjs"];
+  const sources = readdirSync(new URL("src/", root)).filter(name => name.endsWith(".ts") && !helpers.includes(name));
   assert.deepEqual(
     [...manifest.pi.extensions].sort(),
     sources.map((name) => `./src/${name}`).sort(),
@@ -16,5 +17,7 @@ test("npm package declares and includes every extension", () => {
   const result = JSON.parse(execFileSync("npm", ["pack", "--dry-run", "--json"], { cwd: root, encoding: "utf8" }));
   const pack = Array.isArray(result) ? result[0] : result[manifest.name];
   const files = new Set(pack.files.map((file) => file.path));
-  for (const path of manifest.pi.extensions) assert.ok(files.has(path.slice(2)), `${path} missing from npm package`);
+  for (const path of [...manifest.pi.extensions, ...helpers.map(name => `./src/${name}`)]) {
+    assert.ok(files.has(path.slice(2)), `${path} missing from npm package`);
+  }
 });

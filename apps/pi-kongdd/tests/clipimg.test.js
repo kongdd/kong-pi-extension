@@ -3,9 +3,10 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
+import { resetCapabilitiesCache, visibleWidth } from "@earendil-works/pi-tui";
 
 const dir = mkdtempSync(join(tmpdir(), "clipimg-test-"));
-const png = Buffer.from("89504e470d0a1a0a010203", "hex");
+const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEElEQVR4nGPYfMYEiBggFAAxngbNogDDjAAAAABJRU5ErkJggg==", "base64");
 const originalEnv = { ...process.env };
 process.env.PI_CODING_AGENT_DIR = dir;
 const { default: clipimg } = await import("../src/clipimg.ts");
@@ -24,19 +25,39 @@ function setup() {
   const notices = [];
   const widgets = [];
   const messages = [];
+  let renderMessage;
   clipimg({
     on: (name, handler) => { handlers[name] = handler; },
     registerCommand: (name, command) => { commands[name] = command.handler; },
     registerShortcut: () => {},
-    registerMessageRenderer: () => {},
+    registerMessageRenderer: (_, render) => { renderMessage = render; },
     sendMessage: (...args) => messages.push(args),
   });
   const ctx = { ui: {
     notify: (...args) => notices.push(args),
     setWidget: (...args) => widgets.push(args),
   } };
-  return { handlers, command: commands.clipboard_image, notices, widgets, messages, ctx };
+  return { handlers, command: commands.clipboard_image, notices, widgets, messages, ctx, renderMessage };
 }
+
+test("missing image previews stay within the terminal width", t => {
+  const protocol = process.env.PI_IMAGE_PROTOCOL;
+  t.after(() => {
+    if (protocol === undefined) delete process.env.PI_IMAGE_PROTOCOL;
+    else process.env.PI_IMAGE_PROTOCOL = protocol;
+    resetCapabilitiesCache();
+  });
+  process.env.PI_IMAGE_PROTOCOL = "kitty";
+  resetCapabilitiesCache();
+  const files = [{ path: join(dir, "missing-preview.png"), kb: 1 }];
+  const component = setup().renderMessage(
+    { content: "", details: { files } }, { outputPad: 0 }, { fg: (_, text) => text },
+  );
+  assert.match(component.render(40)[0], /图片无法预览/);
+  for (const width of [2, 40, 80]) {
+    assert.ok(component.render(width).every(line => visibleWidth(line) <= width));
+  }
+});
 
 test("context loads valid PNGs in order and leaves unrelated messages unchanged", () => {
   const { handlers } = setup();
@@ -86,8 +107,12 @@ test("captures, selectively clears, and sends pending images only for interactiv
   process.env.PATH = `${dir}:${originalEnv.PATH}`;
   delete process.env.WIN_SSH_HOST;
   const { handlers, command, notices, widgets, messages, ctx } = setup();
-  for (let i = 0; i < 3; i++) await command("", ctx);
-  assert.equal(notices.filter(([, level]) => level === "error").length, 0);
+  for (let i = 0; i < 3; i++) {
+    await command("", ctx);
+    assert.deepEqual(notices.at(-2), ["saving...", "info"]);
+    assert.match(notices.at(-1)[0], /^saving used \d+\.\d{2}s$/);
+    assert.equal(notices.at(-1)[1], "info");
+  }
   assert.deepEqual(handlers.input({ source: "extension", text: "ignored" }, ctx), { action: "continue" });
   await command("clear 1, 3-3, 1", ctx);
   assert.deepEqual(notices.at(-1), ["已删除第 1,3 张图片", "info"]);
@@ -99,5 +124,20 @@ test("captures, selectively clears, and sends pending images only for interactiv
   assert.equal(sent.details.files.length, 1);
   assert.deepEqual(readFileSync(sent.details.files[0].path), png);
   assert.equal(widgets.at(-1)[1], undefined);
+  const corrupt = Buffer.from(png);
+  corrupt[42] ^= 1; // IDAT 数据损坏，文件头尾和长度不变。
+  for (const invalid of [Buffer.alloc(0), corrupt]) {
+    writeFileSync(source, invalid);
+    notices.length = 0;
+    await command("", ctx);
+    assert.deepEqual(notices, [["saving...", "info"], ["clipboard_image：图片数据无效", "error"]]);
+    assert.deepEqual(handlers.input({ source: "interactive", text: "again" }, ctx), { action: "continue" });
+  }
+
+  rmSync(source);
+  notices.length = 0;
+  await command("", ctx);
+  assert.deepEqual(notices.map(([, level]) => level), ["info", "error"]);
+  assert.equal(notices[0][0], "saving...");
   assert.deepEqual(handlers.input({ source: "interactive", text: "again" }, ctx), { action: "continue" });
 });

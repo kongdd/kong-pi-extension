@@ -29,7 +29,7 @@ test("shows the selected Codex quota and preserves its colors", async () => {
   handlers.session_start({}, ctx);
   await settled();
   assert.deepEqual(calls[0][1], ["FORCE_COLOR=1", "ai-quota", "-p", "openai", "--compact"]);
-  assert.deepEqual(statuses.at(-1), ["ai-quota", "openai \x1b[32m42%\x1b[0m/80% ↻ 3d"]);
+  assert.deepEqual(statuses.at(-1), ["ai-quota", "openai \x1b[32m42%\x1b[0m/80% ↻ 3d 2h"]);
 });
 
 test("handles DeepSeek balance and unavailable quota", async () => {
@@ -57,6 +57,79 @@ test("cancels stale requests and ignores their results", async () => {
   requests[0].resolve({ code: 0, killed: false, stdout: "Codex\n  5h  90%  1h\n" });
   await settled();
   assert.deepEqual(statuses.at(-1), ["ai-quota", "openai 20% ↻ 1h"]);
+});
+
+function mockPolling(t, seconds) {
+  const key = "PI_QUOTA_INTERVAL_SECONDS";
+  const previous = process.env[key];
+  const set = (value) => {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  };
+  t.after(() => set(previous));
+  set(seconds);
+  t.mock.timers.enable({ apis: ["setInterval"] });
+}
+
+test("polls every two minutes across retries, stopping on settle or shutdown", async (t) => {
+  mockPolling(t);
+  const exec = t.mock.fn(async () => ({ code: 0, stdout: "Codex\n  5h  42%  1h\n" }));
+  const { handlers, ctx, statuses } = setup(exec);
+  const tick = (ms) => t.mock.timers.tick(ms);
+
+  handlers.agent_start({}, ctx);
+  tick(60_000);
+  handlers.agent_start({}, ctx); // A retry must not postpone the next refresh.
+  tick(59_999);
+  assert.equal(exec.mock.callCount(), 0);
+  tick(1);
+  await settled();
+  assert.deepEqual(statuses.at(-1), ["ai-quota", "openai 42% ↻ 1h"]);
+  tick(120_000);
+  assert.equal(exec.mock.callCount(), 2);
+  await settled();
+
+  handlers.agent_settled({}, ctx);
+  await settled();
+  tick(120_000);
+  assert.equal(exec.mock.callCount(), 3);
+  handlers.agent_start({}, ctx);
+  handlers.session_shutdown({}, ctx);
+  tick(120_000);
+  assert.equal(exec.mock.callCount(), 3);
+});
+
+for (const [seconds, delay] of [["60", 60_000], ["-1", 120_000], ["9999999", 120_000]]) {
+  test(`quota interval ${seconds}s schedules a refresh after ${delay}ms`, (t) => {
+    mockPolling(t, seconds);
+    const exec = t.mock.fn(async () => ({ code: 1 }));
+    const { handlers, ctx } = setup(exec);
+    handlers.agent_start({}, ctx);
+    t.mock.timers.tick(delay - 1);
+    assert.equal(exec.mock.callCount(), 0);
+    t.mock.timers.tick(1);
+    assert.equal(exec.mock.callCount(), 1);
+    handlers.session_shutdown({}, ctx);
+  });
+}
+
+test("skips ticks during a slow quota request and resumes on the next tick", async (t) => {
+  mockPolling(t, "5");
+  const { promise, resolve } = Promise.withResolvers();
+  const exec = t.mock.fn(() => promise);
+  const { handlers, ctx, statuses } = setup(exec);
+
+  handlers.agent_start({}, ctx);
+  t.mock.timers.tick(5_000);
+  t.mock.timers.tick(5_000);
+  assert.equal(exec.mock.callCount(), 1);
+
+  resolve({ code: 0, stdout: "Codex\n  5h  42%  1h\n" });
+  await settled();
+  assert.deepEqual(statuses.at(-1), ["ai-quota", "openai 42% ↻ 1h"]);
+  t.mock.timers.tick(5_000);
+  assert.equal(exec.mock.callCount(), 2);
+  handlers.session_shutdown({}, ctx);
 });
 
 test("does not query without a supported TUI provider", () => {

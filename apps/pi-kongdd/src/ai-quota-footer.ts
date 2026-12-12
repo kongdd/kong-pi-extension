@@ -39,11 +39,7 @@ function quotaCell(report: string, provider: string): string | undefined {
       if (!match) continue;
       cells.push(match[1]!.replace(/ /g, ""));
       if (!duration) {
-        duration = match[2]!.replace(/(\d+)d\s+(\d+)h\s+(\d+)m/, (time, days, hours, minutes) =>
-          Number(days) > 2 || (Number(days) === 2 && Number(hours) + Number(minutes) > 0)
-            ? `${days}d`
-            : time,
-        );
+        duration = match[2]!.replace(/(\d+d\s+\d+h)\s+\d+m\b/, "$1");
       }
     }
   }
@@ -51,7 +47,18 @@ function quotaCell(report: string, provider: string): string | undefined {
 }
 
 export default function quotaFooter(pi: ExtensionAPI): void {
+  const seconds = Number(process.env.PI_QUOTA_INTERVAL_SECONDS);
+  const intervalMs = Number.isInteger(seconds) && seconds > 0 && seconds * 1000 <= 2 ** 31 - 1
+    ? seconds * 1000
+    : 120_000;
+
   let pending: AbortController | undefined;
+  let timer: ReturnType<typeof setInterval> | undefined;
+
+  const stopPolling = () => {
+    clearInterval(timer);
+    timer = undefined;
+  };
 
   const clear = (ctx: ExtensionContext) => {
     pending?.abort();
@@ -59,13 +66,13 @@ export default function quotaFooter(pi: ExtensionAPI): void {
     ctx.ui.setStatus(STATUS, undefined);
   };
 
-  const refresh = async (ctx: ExtensionContext) => {
+  const refresh = async (ctx: ExtensionContext, periodic = false) => {
     if (ctx.mode !== "tui") return;
-    clear(ctx);
+    if (!periodic) clear(ctx);
 
     const modelProvider = ctx.model?.provider ?? "";
     const provider = PROVIDERS[modelProvider];
-    if (!provider) return;
+    if (!provider || pending) return;
 
     const request = new AbortController();
     pending = request;
@@ -91,9 +98,18 @@ export default function quotaFooter(pi: ExtensionAPI): void {
     }
   };
 
-  // Query at startup, on model changes and after each settled conversation; no polling.
-  pi.on("agent_settled", (_event, ctx) => { void refresh(ctx); });
   pi.on("session_start", (_event, ctx) => { void refresh(ctx); });
   pi.on("model_select", (_event, ctx) => { void refresh(ctx); });
-  pi.on("session_shutdown", (_event, ctx) => clear(ctx));
+  pi.on("agent_start", (_event, ctx) => {
+    if (ctx.mode !== "tui") return;
+    timer ??= setInterval(() => { void refresh(ctx, true); }, intervalMs);
+  });
+  pi.on("agent_settled", (_event, ctx) => {
+    stopPolling();
+    void refresh(ctx);
+  });
+  pi.on("session_shutdown", (_event, ctx) => {
+    stopPolling();
+    clear(ctx);
+  });
 }

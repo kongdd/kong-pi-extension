@@ -4,7 +4,7 @@
   "description": "Personal extensions for Pi coding agent",
   "type": "module",
   "keywords": ["pi-package"],
-  "files": ["src/*.ts"],
+  "files": ["src/*.ts", "src/clip-preview.cjs"],
   "scripts": {
     "test": "node --test"
   },
@@ -13,6 +13,7 @@
       "./src/ai-quota-footer.ts",
       "./src/clipimg.ts",
       "./src/context-footer.ts",
+      "./src/image-gen-codex.ts",
       "./src/pi-vscode-context.ts",
       "./src/rtk.ts",
       "./src/short.ts",

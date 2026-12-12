@@ -1,9 +1,12 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { Worker } from "node:worker_threads";
+import { watchInbox } from "./herdr-inbox.ts";
+import { isPng, MAX_PNG } from "./png.ts";
 import {
   getAgentDir,
   type ExtensionAPI,
@@ -23,66 +26,42 @@ import {
 } from "@earendil-works/pi-tui";
 
 const execFileAsync = promisify(execFile);
-const MAX_PNG = 18 * 1024 * 1024;
 const WIDGET_ID = "clipboard_image";
+const require = createRequire(import.meta.url);
 const THUMB_W = 20;
 const THUMB_H = 6;
-const GAP = 1;
 const DIR = join(getAgentDir(), "media", "clipboard_image");
-const require = createRequire(import.meta.url);
 
 type Shot = { path: string; kb: number };
 type Details = { files?: Shot[] };
 
-/** 横排合成一张 PNG，避免同一行多张 Kitty 图片无法被 pi 完整追踪。 */
-function thumbnailStrip(files: Shot[], columns: number) {
-  const { PhotonImage, resize, watermark, SamplingFilter } = require("@silvia-odwyer/photon-node");
-  const cell = getCellDimensions();
-  const height = THUMB_H * cell.heightPx;
-  const allocated = [];
-  const thumbs = [];
-  let used = 0;
-  let labels = "";
-  try {
-    for (const [i, file] of files.entries()) {
-      const label = `[${i + 1}] ${file.kb} KB`;
-      const x = used + (i ? GAP : 0);
-      if (x + Math.min(columns, label.length) > columns) break;
-      const data = loadPng(file.path);
-      if (!data) throw new Error(`第 ${i + 1} 张图片无法读取`);
-      const source = PhotonImage.new_from_base64(data);
-      allocated.push(source);
-      const scale = Math.min(
-        (Math.min(THUMB_W, columns) * cell.widthPx) / source.get_width(),
-        height / source.get_height(),
-      );
-      const width = Math.max(1, Math.round(source.get_width() * scale));
-      // 按实际图宽排版，只为标签保留必要空间。
-      const slot = Math.min(columns, Math.max(Math.ceil(width / cell.widthPx), label.length));
-      if (x + slot > columns) break;
-      const image = resize(
-        source, width, Math.max(1, Math.round(source.get_height() * scale)),
-        SamplingFilter.Lanczos3,
-      );
-      allocated.push(image);
-      thumbs.push({ image, x });
-      labels = labels.padEnd(x) + label;
-      used = x + slot;
-    }
-    const width = used * cell.widthPx;
-    const sheet = new PhotonImage(new Uint8Array(width * height * 4), width, height);
-    allocated.push(sheet);
-    for (const { image, x } of thumbs) {
-      watermark(sheet, image, BigInt(x * cell.widthPx), 0n);
-    }
-    return {
-      data: Buffer.from(sheet.get_bytes()).toString("base64"),
-      labels,
-      count: thumbs.length,
-    };
-  } finally {
-    for (const image of allocated) image.free();
+type Strip = { data: string; labels: string; count: number };
+let worker: Worker | undefined, sequence = 0;
+const requests = new Map<number, (strip?: Strip, error?: string) => void>();
+
+function stopPreview(reason = "预览已关闭") {
+  const active = worker;
+  worker = undefined;
+  void active?.terminate();
+  for (const done of requests.values()) done(undefined, reason);
+  requests.clear();
+}
+
+function thumbnailStrip(files: Shot[], columns: number, done: (strip?: Strip, error?: string) => void) {
+  if (!worker) {
+    const active = new Worker(new URL("./clip-preview.cjs", import.meta.url));
+    worker = active;
+    active.on("message", ({ id, result, error }) => {
+      const callback = requests.get(id);
+      requests.delete(id);
+      callback?.(result, error);
+    });
+    active.on("error", error => { if (worker === active) stopPreview(error.message); });
+    active.on("exit", () => { if (worker === active) stopPreview(); });
+    active.unref();
   }
+  requests.set(++sequence, done);
+  worker.postMessage({ id: sequence, files, columns, cell: getCellDimensions(), heightCells: THUMB_H, widthCells: THUMB_W });
 }
 
 /** 一个图片块占六行，标签独占一行；占位行不能套 Box 填充背景。 */
@@ -93,7 +72,9 @@ class Thumbnails {
   private images: Shot[];
   private theme: Theme;
 
-  constructor(images: Shot[], theme: Theme) {
+  private redraw?: () => void;
+  constructor(images: Shot[], theme: Theme, redraw?: () => void) {
+    this.redraw = redraw;
     this.images = images;
     this.theme = theme;
   }
@@ -105,30 +86,33 @@ class Thumbnails {
   render(width: number): string[] {
     const protocol = getCapabilities().images;
     if (this.cache?.width === width && this.cache.protocol === protocol) return this.cache.lines;
-    let lines: string[] = [];
-    let footer = `[${this.images.length} 张图片]`;
-    try {
-      if (protocol) {
-        const columns = Math.max(1, width - 2);
-        const strip = thumbnailStrip(this.images, columns);
-        const image = new Image(
-          strip.data,
-          "image/png",
-          { fallbackColor: (s) => this.theme.fg("muted", s) },
-          { maxWidthCells: columns, maxHeightCells: THUMB_H, imageId: this.imageId },
-        );
-        const hidden = this.images.length - strip.count;
-        const suffix = hidden ? `  +${hidden}` : "";
-        footer = truncateToWidth(strip.labels, Math.max(0, width - suffix.length), "") + suffix;
-        lines = [...image.render(width)];
+    const footer = (text: string) => this.theme.fg("muted", truncateToWidth(text, width));
+    const lines = [footer(`[${this.images.length} 张图片]`), ""];
+    const frame = this.cache = { width, protocol, lines };
+    if (protocol && width > 2) {
+      const columns = Math.min(512, width - 2);
+      const complete = (strip?: Strip, error?: string) => {
+        if (this.cache !== frame) return;
+        if (!strip) frame.lines = [footer(`图片无法预览：${error}`), ""];
+        else {
+          const image = new Image(strip.data, "image/png", { fallbackColor: s => this.theme.fg("muted", s) },
+            { maxWidthCells: columns, maxHeightCells: THUMB_H, imageId: this.imageId });
+          const hidden = this.images.length - strip.count;
+          const suffix = hidden ? `  +${hidden}` : "";
+          const label = truncateToWidth(strip.labels, Math.max(0, width - suffix.length), "") + suffix;
+          frame.lines = [...image.render(width), footer(label), ""];
+        }
+        this.redraw?.();
+      };
+      if (this.redraw) thumbnailStrip(this.images, columns, complete);
+      else {
+        // Transcript renderers do not have a TUI redraw handle.
+        try { complete(require("./clip-preview.cjs").strip({ files: this.images, columns,
+          cell: getCellDimensions(), heightCells: THUMB_H, widthCells: THUMB_W })); }
+        catch (error) { complete(undefined, String(error)); }
       }
-    } catch (error) {
-      footer = `图片无法预览：${error instanceof Error ? error.message : error}`;
     }
-    // 终端间距以整行为单位，隔开大小标签与正文或输入框。
-    lines.push(this.theme.fg("muted", truncateToWidth(footer, width)), "");
-    this.cache = { width, protocol, lines };
-    return lines;
+    return frame.lines;
   }
 }
 
@@ -141,6 +125,18 @@ export default function clipboard_image(pi: ExtensionAPI) {
     resetCapabilitiesCache();
   }
   let pending: Shot[] = [];
+  let closeInbox: (() => void) | undefined;
+  pi.on("session_start", (_event, ctx) => {
+    if (!ctx.hasUI || !process.stdin.isTTY) return;
+    try {
+      closeInbox = watchInbox(DIR, (file, elapsedMs) => {
+        pending.push(file);
+        update(ctx);
+        ctx.ui.notify(`接收保存耗时：${elapsedMs.toFixed(2)} ms`, "info");
+      }, error => ctx.ui.notify(`Herdr 图片：${error.message}`, "error"));
+    } catch (error) { ctx.ui.notify(`Herdr 图片：${error}`, "error"); }
+  });
+  pi.on("session_shutdown", () => { closeInbox?.(); stopPreview(); });
 
   pi.registerShortcut(process.platform === "darwin" ? "ctrl+v" : "alt+v", {
     description: "Paste clipboard text or attach an image",
@@ -177,7 +173,7 @@ export default function clipboard_image(pi: ExtensionAPI) {
       const files = (m.details as Details | undefined)?.files;
       if (!files?.length) return m;
       const images = files.flatMap((f) => {
-        const data = loadPng(f.path);
+        const data = loadPng(f.path)?.toString("base64");
         return data ? [{ type: "image" as const, data, mimeType: "image/png" }] : [];
       });
       const content = typeof m.content === "string"
@@ -191,7 +187,7 @@ export default function clipboard_image(pi: ExtensionAPI) {
     const images = [...pending];
     ctx.ui.setWidget(
       WIDGET_ID,
-      images.length ? (_tui, theme) => new Thumbnails(images, theme) : undefined,
+      images.length ? (tui, theme) => new Thumbnails(images, theme, () => tui.requestRender()) : undefined,
     );
   }
 
@@ -282,22 +278,23 @@ async function captureClipboard(): Promise<Shot> {
     maxBuffer: MAX_PNG,
     timeout: 10_000,
   });
-  if (remote) {
-    if (!isPng(stdout)) throw new Error("图片数据无效");
-    writeFileSync(path, stdout);
+  const data = loadPng(remote ? stdout : path);
+  if (!data) {
+    if (!remote) rmSync(path, { force: true });
+    throw new Error("图片数据无效");
   }
-  return { path, kb: Math.floor(statSync(path).size / 1024) };
+  if (remote) writeFileSync(path, data);
+  return { path, kb: Math.floor(data.length / 1024) };
 }
 
-function loadPng(path: string) {
+function loadPng(source: string | Buffer) {
   try {
-    const png = readFileSync(path);
-    return isPng(png) ? png.toString("base64") : undefined;
+    if (typeof source === "string") {
+      if (statSync(source).size > MAX_PNG) return;
+      source = readFileSync(source);
+    }
+    return isPng(source) ? source : undefined;
   } catch {
     return;
   }
-}
-
-function isPng(data: Buffer) {
-  return data.length <= MAX_PNG && data.subarray(0, 8).toString("hex") === "89504e470d0a1a0a";
 }

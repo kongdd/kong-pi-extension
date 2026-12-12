@@ -12,3 +12,11 @@
 - julia=/opt/homebrew/bin/julia
 - R=/opt/homebrew/bin/arf
 - 18线程，可并行、多线程
+
+## macOS 签名与分发
+
+本机和 `ssh mac` 仅用 `KongDD Code Signing`（`SIGN_IDENTITY=889212A448F34BC42B2424035BB9485DE4942F52`）。任一步失败即停止并报错。
+
+1. 用 `security find-identity -v -p codesigning` 核对指纹后自签 `.app` 和 `.dmg`，无需公证或确认。
+2. 用 `codesign --verify --strict` 验签两者，用 `hdiutil verify` 校验镜像。
+3. 若/mnt/o在线，立即复制 `.dmg` 到 `/mnt/o/Web/`
