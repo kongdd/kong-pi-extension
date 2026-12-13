@@ -38,33 +38,19 @@ export default function contextFooter(pi: ExtensionAPI): void {
         dispose,
         invalidate() {},
         render(width: number): string[] {
-          let input = 0;
-          let output = 0;
-          let read = 0;
-          let write = 0;
           let cost = 0;
           let cacheHit: number | undefined;
 
           for (const entry of ctx.sessionManager.getEntries()) {
             if (entry.type !== "message" || entry.message.role !== "assistant") continue;
             const usage = entry.message.usage;
-            input += usage.input;
-            output += usage.output;
-            read += usage.cacheRead;
-            write += usage.cacheWrite;
             cost += usage.cost.total;
             const prompt = usage.input + usage.cacheRead + usage.cacheWrite;
             cacheHit = prompt ? usage.cacheRead / prompt * 100 : undefined;
           }
 
-          const stats = [
-            input && `↑${formatTokens(input)}`,
-            output && `↓${formatTokens(output)}`,
-            read && `R${formatTokens(read)}`,
-            write && `W${formatTokens(write)}`,
-            (read || write) && cacheHit !== undefined && `CH${cacheHit.toFixed(1)}%`,
-          ].filter(Boolean);
-
+          const stats: string[] = [];
+          if (cacheHit !== undefined) stats.push(`CH${cacheHit.toFixed(1)}%`);
           if (cost) stats.push(`$${cost.toFixed(3)}`);
 
           const usage = ctx.getContextUsage();
@@ -107,7 +93,13 @@ export default function contextFooter(pi: ExtensionAPI): void {
           const extraStatuses = [...statuses]
             .filter(([key]) => key !== "auto-model")
             .sort(([a], [b]) => a.localeCompare(b))
-            .map(([, text]) => text.replace(/\s+/g, " ").trim());
+            .map(([key, text]) => {
+              if (key === "friday") return text.replace("Friday ", "💁");
+              if (key === "ponytail") {
+                return text.replace(/^.*?🐴 */, "🐴 ").replace("ponytail: ", "").replace(/([🌿⚡🔥]) /u, "$1");
+              }
+              return text.replace(/\s+/g, " ").trim();
+            });
           if (extraStatuses.length) lines.push(truncateToWidth(extraStatuses.join(" "), width));
 
           return lines;

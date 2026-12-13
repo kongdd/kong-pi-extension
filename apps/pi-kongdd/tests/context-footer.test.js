@@ -54,7 +54,7 @@ test("registers only in TUI and manages branch updates", () => {
   assert.equal(state.disposed, true);
 });
 
-test("renders accumulated usage, latest cache hit and cost without a subscription label", (t) => {
+test("shows only the latest cache hit rate and total cost before context", (t) => {
   const home = process.env.HOME;
   process.env.HOME = tmpdir();
   t.after(() => {
@@ -70,25 +70,44 @@ test("renders accumulated usage, latest cache hit and cost without a subscriptio
   ];
   const lines = state.create().render(120);
   assert.equal(lines[0], `~${sep}project (main) • session`);
-  assert.match(lines[1], /↑2\.0k ↓500 R4\.0k W1\.0k CH50\.0% \$0\.015 10k\/200k\s+model • thinking off$/);
+  assert.match(lines[1], /^CH50\.0% \$0\.015 10k\/200k\s+model • thinking off$/);
+});
+
+test("distinguishes zero cache hits from missing usage", () => {
+  const state = setup();
+  const component = state.create();
+  assert.match(component.render(80)[1], /^10k\/200k /);
+  state.ctx.sessionManager.getEntries = () => [message(1000, 200, 0, 0, 0)];
+  assert.match(component.render(80)[1], /^CH0\.0% 10k\/200k /);
 });
 
 test("handles unknown context, thresholds, auto routing and sorted statuses", () => {
   const state = setup({ model: { id: "auto-model", provider: "jev", contextWindow: 100000 } });
   state.ctx.getContextUsage = () => ({ tokens: null, percent: 91 });
   state.statuses.set("z", " last  status ");
+  state.statuses.set("friday", "◉ Friday speaking... 1.5×");
+  state.statuses.set("ponytail", "○ 🐴 ponytail: ⚡ FULL");
   state.statuses.set("auto-model", "routed model");
   state.statuses.set("a", "first\nstatus");
   const component = state.create();
   const lines = component.render(80);
   assert.match(lines[1], /\?\/100k.*routed model$/);
   assert.deepEqual(state.colors.find(([, text]) => text === "?/100k"), ["error", "?/100k"]);
-  assert.equal(lines[2], "first status last status");
+  assert.equal(lines[2], "first status ◉ 💁speaking... 1.5× 🐴 ⚡FULL last status");
   state.colors.length = 0;
   state.ctx.getContextUsage = () => ({ tokens: 0, percent: 71 });
   state.statuses.delete("auto-model");
   assert.match(component.render(80)[1], /auto-model: 待路由$/);
   assert.deepEqual(state.colors.find(([, text]) => text === "0/100k"), ["warning", "0/100k"]);
+});
+
+test("keeps each ponytail icon next to its mode", () => {
+  const state = setup();
+  const component = state.create();
+  for (const [icon, mode] of [["🌿", "LITE"], ["⚡", "FULL"], ["🔥", "ULTRA"]]) {
+    state.statuses.set("ponytail", `● 🐴 ponytail: ${icon} ${mode}`);
+    assert.equal(component.render(80)[2], `🐴 ${icon}${mode}`);
+  }
 });
 
 test("constrains all lines to the available width", () => {

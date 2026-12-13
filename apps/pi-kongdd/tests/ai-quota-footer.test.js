@@ -32,6 +32,30 @@ test("shows the selected Codex quota and preserves its colors", async () => {
   assert.deepEqual(statuses.at(-1), ["ai-quota", "openai \x1b[32m42%\x1b[0m/80% ↻ 3d 2h"]);
 });
 
+test("shows a repeated Codex weekly quota once without merging distinct reset times", async () => {
+  const wk = "  wk  \x1b[32m 0%\x1b[0m  6d 19h 12m\n";
+  for (const [short, expected] of [
+    ["", "\x1b[32m0%\x1b[0m ↻ 6d 19h"],
+    ["  5h  0%  6d 19h 12m\n", "\x1b[32m0%\x1b[0m ↻ 6d 19h"],
+    ["  5h  0%  4h 12m\n", "0%/\x1b[32m0%\x1b[0m ↻ 4h 12m"],
+  ]) {
+    const { handlers, statuses, ctx } = setup(async () => ({ code: 0, stdout: `Codex\n${short}${wk}` }));
+    handlers.session_start({}, ctx);
+    await settled();
+    assert.deepEqual(statuses.at(-1), ["ai-quota", `openai ${expected}`]);
+  }
+});
+
+test("keeps equal Codex windows unless the reset exceeds five hours", async () => {
+  for (const [time, quota] of [["4h 59m", "20%/20%"], ["5h 00m", "20%/20%"], ["5h 01m", "20%"]]) {
+    const stdout = `Codex\n  5h  20%  ${time}\n  wk  20%  ${time}\n`;
+    const { handlers, statuses, ctx } = setup(async () => ({ code: 0, stdout }));
+    handlers.session_start({}, ctx);
+    await settled();
+    assert.deepEqual(statuses.at(-1), ["ai-quota", `openai ${quota} ↻ ${time}`]);
+  }
+});
+
 test("handles DeepSeek balance and unavailable quota", async () => {
   const ok = setup(async () => ({ code: 0, killed: false, stdout: "DeepSeek\n  bal  $12.34\n" }), "deepseek");
   ok.handlers.session_start({}, ok.ctx);

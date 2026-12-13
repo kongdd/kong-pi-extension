@@ -15,12 +15,20 @@ const PROVIDERS: Record<string, string> = {
   "github-copilot": "github-copilot",
 };
 
+function exceedsFiveHours(quota: string): boolean {
+  const time = quota.match(/%\s+(?:(\d+)d\s*)?(?:(\d+)h\s*)?(?:(\d+)m)?$/);
+  if (!time) return false;
+  const [, days = 0, hours = 0, minutes = 0] = time;
+  return Number(days) > 0 || Number(hours) * 60 + Number(minutes) > 5 * 60;
+}
+
 // Read the compact report, retaining ai-quota's exact ANSI colors and rounding.
 // Join available windows as 5h%/wk%/mo%; single-pool providers show one percentage.
 // Grok's first column is a weekly pool, not a five-hour window.
 function quotaCell(report: string, provider: string): string | undefined {
   let selected = false;
   const cells: string[] = [];
+  let codex5h: string | undefined;
   let duration = "";
   for (const line of report.split("\n")) {
     const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
@@ -37,9 +45,16 @@ function quotaCell(report: string, provider: string): string | undefined {
     } else if (selected && provider !== "deepseek" && /^\s+(?:5h|wk|mo)\s/.test(plain)) {
       const match = line.match(/((?:\x1b\[[0-9;]*m)?\s*\d+%(?:\x1b\[[0-9;]*m)?)\s+(.+)$/);
       if (!match) continue;
+      // Equal rounded values alone cannot rule out a real five-hour window.
+      if (provider === "openai-codex") {
+        const [window, ...values] = plain.trim().split(/\s+/);
+        const quota = values.join(" ");
+        if (window === "5h") codex5h = quota;
+        if (window === "wk" && quota === codex5h && exceedsFiveHours(quota)) cells.pop();
+      }
       cells.push(match[1]!.replace(/ /g, ""));
       if (!duration) {
-        duration = match[2]!.replace(/(\d+d\s+\d+h)\s+\d+m\b/, "$1");
+        duration = match[2]!.replace(/([1-9]\d*d\s+\d+h)\s+\d+m\b/, "$1");
       }
     }
   }
