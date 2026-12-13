@@ -5,7 +5,7 @@ import { join, sep } from "node:path";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import contextFooter from "../src/context-footer.ts";
 
-function setup(overrides = {}) {
+function setup(overrides = {}, exec = async () => ({ code: 0, stdout: "" })) {
   const handlers = {};
   const colors = [];
   const statuses = new Map();
@@ -29,12 +29,13 @@ function setup(overrides = {}) {
     getAvailableProviderCount: () => 2,
     getGitBranch: () => "main",
   };
-  contextFooter({ on: (event, handler) => { handlers[event] = handler; }, getThinkingLevel: () => "off" });
+  contextFooter({ exec, on: (event, handler) => { handlers[event] = handler; }, getThinkingLevel: () => "off" });
   handlers.session_start({}, ctx);
   return {
     ctx, statuses, colors,
     create: () => factory?.({ requestRender: () => { renders++; } }, { fg: (color, text) => { colors.push([color, text]); return text; } }, footer),
     branchChange: () => branchChange(),
+    settle: () => handlers.agent_settled({}, ctx),
     get renders() { return renders; },
     get disposed() { return disposed; },
   };
@@ -54,6 +55,69 @@ test("registers only in TUI and manages branch updates", () => {
   assert.equal(state.disposed, true);
 });
 
+const nextTick = () => new Promise((resolve) => setImmediate(resolve));
+
+test("refreshes Git totals in the background, never during render", async () => {
+  const calls = [];
+  const state = setup({}, (cmd, args, options) => new Promise((resolve) => {
+    calls.push({ cmd, args, options, resolve });
+  }));
+  const component = state.create();
+  assert.equal(calls[0].cmd, "git");
+  assert.ok(calls[0].args.includes("HEAD"));
+  assert.equal(calls[0].options.cwd, state.ctx.cwd);
+  assert.doesNotMatch(component.render(100)[0], /files:/);
+  calls[0].resolve({ code: 0, stdout: "700\t500\ta.ts\n100\t100\tb.ts\n-\t-\tc.png\n" });
+  await nextTick();
+  assert.equal(state.renders, 1);
+  assert.match(component.render(100)[0], /\(main\) 3 files: \+800 -600 • session$/);
+  assert.ok(state.colors.some(([color, text]) => color === "success" && text === "+800"));
+  assert.ok(state.colors.some(([color, text]) => color === "error" && text === "-600"));
+  assert.equal(calls.length, 1);
+  assert.equal(state.settle(), undefined);
+  assert.match(component.render(100)[0], /3 files:/);
+  calls[1].resolve({ code: 0, stdout: "" });
+  await nextTick();
+  assert.doesNotMatch(component.render(100)[0], /files:/);
+  component.dispose();
+});
+
+test("shortens long paths before clipping Git stats, even with a session name", async () => {
+  const cwd = join(tmpdir(), "long-parent-directory", "项目");
+  const state = setup({ cwd }, async () => ({ code: 0, stdout: "800\t600\ta\n" }));
+  const component = state.create();
+  await nextTick();
+  const stats = "1 files: +800 -600";
+  for (const expected of [`…${sep}项目 (main) ${stats}`, `项目 (main) ${stats}`, stats]) {
+    assert.equal(component.render(visibleWidth(expected))[0], expected);
+  }
+  for (let width = visibleWidth(stats); width <= 90; width++) {
+    const header = component.render(width)[0];
+    assert.ok(visibleWidth(header) <= width);
+    assert.ok(header.includes(stats));
+  }
+  component.dispose();
+});
+
+test("ignores stale Git results, non-repositories and disposed footers", async () => {
+  const requests = [];
+  const state = setup({}, (_cmd, _args, { signal }) => new Promise((resolve) => {
+    requests.push({ signal, resolve });
+  }));
+  const component = state.create();
+  state.settle();
+  assert.ok(requests[0].signal.aborted);
+  requests[1].resolve({ code: 128, stdout: "" });
+  requests[0].resolve({ code: 0, stdout: "2\t1\ta.ts\n" });
+  await nextTick();
+  assert.doesNotMatch(component.render(100)[0], /files:/);
+  state.branchChange();
+  component.dispose();
+  assert.ok(requests[2].signal.aborted);
+  state.settle();
+  assert.equal(requests.length, 3);
+});
+
 test("shows only the latest cache hit rate and total cost before context", (t) => {
   const home = process.env.HOME;
   process.env.HOME = tmpdir();
@@ -70,7 +134,7 @@ test("shows only the latest cache hit rate and total cost before context", (t) =
   ];
   const lines = state.create().render(120);
   assert.equal(lines[0], `~${sep}project (main) • session`);
-  assert.match(lines[1], /^CH50\.0% \$0\.015 10k\/200k\s+model • thinking off$/);
+  assert.equal(lines[1], "CH50.0% $0.015 10k/200k model • thinking off");
 });
 
 test("distinguishes zero cache hits from missing usage", () => {
