@@ -1,3 +1,10 @@
 {
-  "classifier": "openrouter/typesafe/jev-1.13"
+  "classifier": "openrouter/typesafe/jev-1.13",
+  "simple": {
+    "model": "openai-codex/gpt-6.2-sol",
+    "effort": "high"
+  },
+  "complex": {
+    "model": "openai-codex/gpt-6.3-astra"
+  }
 }

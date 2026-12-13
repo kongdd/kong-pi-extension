@@ -61,12 +61,22 @@ function quotaCell(report: string, provider: string): string | undefined {
   return cells.length ? `${cells.join("/")} ↻ ${duration}` : undefined;
 }
 
+function lastProvider(ctx: ExtensionContext): string | undefined {
+  const entry = ctx.sessionManager.getBranch().findLast((entry) =>
+    entry.type === "model_change" || (entry.type === "message" && entry.message.role === "assistant"),
+  );
+  return entry?.type === "message" && entry.message.role === "assistant" ? entry.message.provider : undefined;
+}
+
 export default function quotaFooter(pi: ExtensionAPI): void {
   const seconds = Number(process.env.PI_QUOTA_INTERVAL_SECONDS);
   const intervalMs = Number.isInteger(seconds) && seconds > 0 && seconds * 1000 <= 2 ** 31 - 1
     ? seconds * 1000
     : 120_000;
 
+  let hardProvider: string | undefined;
+  let waiting: ExtensionContext | undefined;
+  let routedProvider: string | undefined;
   let pending: AbortController | undefined;
   let timer: ReturnType<typeof setInterval> | undefined;
 
@@ -85,7 +95,7 @@ export default function quotaFooter(pi: ExtensionAPI): void {
     if (ctx.mode !== "tui") return;
     if (!periodic) clear(ctx);
 
-    const modelProvider = ctx.model?.provider ?? "";
+    const modelProvider = (ctx.model?.api === "pi-virtual" ? routedProvider : ctx.model?.provider) ?? "";
     const provider = PROVIDERS[modelProvider];
     if (!provider || pending) return;
 
@@ -113,8 +123,34 @@ export default function quotaFooter(pi: ExtensionAPI): void {
     }
   };
 
-  pi.on("session_start", (_event, ctx) => { void refresh(ctx); });
-  pi.on("model_select", (_event, ctx) => { void refresh(ctx); });
+  // Either extension may receive session_start first.
+  pi.events.on("auto-model:hard-provider", (provider) => {
+    if (typeof provider !== "string") return;
+    hardProvider = provider;
+    if (!waiting || routedProvider === provider) return;
+    routedProvider = provider;
+    void refresh(waiting);
+  });
+
+  const select = (ctx: ExtensionContext, restore: boolean) => {
+    if (ctx.mode !== "tui") return;
+    waiting = ctx.model?.provider === "jev" && ctx.model.id === "auto-model" ? ctx : undefined;
+    routedProvider = waiting ? hardProvider
+      : restore && ctx.model?.api === "pi-virtual" ? lastProvider(ctx) : undefined;
+    void refresh(ctx);
+  };
+
+  pi.on("session_start", (_event, ctx) => select(ctx, true));
+  pi.on("model_select", (event, ctx) => select(ctx, event.source === "restore"));
+  // Virtual selections stay in ctx.model; assistant messages carry the physical provider.
+  pi.on("message_start", ({ message }, ctx) => {
+    if (ctx.model?.api !== "pi-virtual" || message.role !== "assistant") return;
+    if (message.api === "pi-virtual") return;
+    waiting = undefined;
+    if (message.provider === routedProvider) return;
+    routedProvider = message.provider;
+    void refresh(ctx);
+  });
   pi.on("agent_start", (_event, ctx) => {
     if (ctx.mode !== "tui") return;
     timer ??= setInterval(() => { void refresh(ctx, true); }, intervalMs);
@@ -124,6 +160,8 @@ export default function quotaFooter(pi: ExtensionAPI): void {
     void refresh(ctx);
   });
   pi.on("session_shutdown", (_event, ctx) => {
+    waiting = undefined;
+    hardProvider = undefined;
     stopPolling();
     clear(ctx);
   });

@@ -14,7 +14,8 @@ function setup(exec, provider = "openai-codex", mode = "tui") {
       setStatus: (key, text) => statuses.push([key, text]),
     },
   };
-  quotaFooter({ on: (event, handler) => { handlers[event] = handler; }, exec });
+  const on = (event, handler) => { handlers[event] = handler; };
+  quotaFooter({ on, events: { on }, exec });
   return { handlers, statuses, ctx };
 }
 
@@ -66,6 +67,74 @@ test("handles DeepSeek balance and unavailable quota", async () => {
   failed.handlers.session_start({}, failed.ctx);
   await settled();
   assert.deepEqual(failed.statuses.at(-1), ["ai-quota", "minimax n/a"]);
+});
+
+const autoModel = { api: "pi-virtual", provider: "jev", id: "auto-model" };
+
+test("auto-model tracks the physical provider across turns, polling and settlement", async (t) => {
+  mockPolling(t);
+  const queries = [];
+  const { handlers, ctx, statuses } = setup(async (_cmd, args) => {
+    queries.push(args[3]);
+    return { code: 0, stdout: "Codex\n  5h  42%  1h\nDeepSeek\n  bal  $12.34\n" };
+  });
+  const start = (provider, model) => handlers.message_start({ message: { role: "assistant", provider, model } }, ctx);
+  ctx.model = autoModel;
+  handlers.session_start({}, ctx);
+  handlers["auto-model:hard-provider"]("openai-codex");
+  await settled();
+  assert.deepEqual(statuses.at(-1), ["ai-quota", "openai 42% ↻ 1h"]);
+  handlers.agent_start({}, ctx);
+  handlers.message_start({ message: { role: "user" } }, ctx);
+  start("openai-codex", "gpt-6.2-sol");
+  handlers["auto-model:hard-provider"]("deepseek");
+  assert.deepEqual(statuses.at(-1), ["ai-quota", "openai 42% ↻ 1h"]);
+  start("openai-codex", "gpt-6.3-astra");
+  assert.deepEqual(queries, ["openai"]);
+  t.mock.timers.tick(120_000);
+  await settled();
+  start("deepseek", "deepseek-chat");
+  assert.deepEqual(statuses.at(-1), ["ai-quota", undefined]);
+  await settled();
+  handlers.agent_settled({}, ctx);
+  await settled();
+  assert.deepEqual(queries, ["openai", "openai", "deepseek-api", "deepseek-api"]);
+  assert.deepEqual(statuses.at(-1), ["ai-quota", "deepseek $12.34"]);
+});
+
+test("pending auto-model uses Hard before the first reply and follows changes until routed", async () => {
+  const queries = [];
+  const { handlers, ctx } = setup(async (_cmd, args) => {
+    queries.push(args[3]);
+    return { code: 1 };
+  });
+  ctx.model = autoModel;
+  handlers["auto-model:hard-provider"]("deepseek");
+  handlers.session_start({}, ctx);
+  assert.deepEqual(queries, ["deepseek-api"]);
+  handlers["auto-model:hard-provider"]("openai-codex");
+  handlers.message_start({ message: { role: "assistant", provider: "deepseek" } }, ctx);
+  handlers["auto-model:hard-provider"]("minimax");
+  assert.deepEqual(queries, ["deepseek-api", "openai", "deepseek-api"]);
+  handlers.model_select({ source: "set" }, ctx);
+  await settled();
+  assert.equal(queries.at(-1), "minimax");
+});
+
+test("restores other virtual providers but does not reuse them after a manual switch", async () => {
+  const { handlers, ctx, statuses } = setup(async () => ({ code: 0, stdout: "Codex\n  5h  42%  1h\n" }));
+  ctx.model = { api: "pi-virtual", provider: "other", id: "router" };
+  ctx.sessionManager = { getBranch: () => [
+    { type: "model_change", provider: "other", modelId: "router" },
+    { type: "message", message: { role: "assistant", provider: "openai-codex" } },
+    { type: "message", message: { role: "toolResult" } },
+  ] };
+  handlers.session_start({}, ctx);
+  await settled();
+  assert.deepEqual(statuses.at(-1), ["ai-quota", "openai 42% ↻ 1h"]);
+  handlers.model_select({ source: "set" }, ctx);
+  await settled();
+  assert.deepEqual(statuses.at(-1), ["ai-quota", undefined]);
 });
 
 test("cancels stale requests and ignores their results", async () => {

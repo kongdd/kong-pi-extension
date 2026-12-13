@@ -110,7 +110,7 @@ export default function contextFooter(pi: ExtensionAPI): void {
           const statuses = footer.getExtensionStatuses();
           let model = ctx.model?.id ?? "no-model";
           if (ctx.model?.provider === "jev" && model === "auto-model") {
-            model = statuses.get("auto-model") ?? "auto-model: 待路由";
+            model = statuses.get("auto-model") ?? "auto (待路由)";
           } else if (ctx.model?.reasoning) {
             const thinking = pi.getThinkingLevel();
             model += ` • ${thinking === "off" ? "thinking off" : thinking}`;

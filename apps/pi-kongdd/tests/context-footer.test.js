@@ -151,17 +151,17 @@ test("handles unknown context, thresholds, auto routing and sorted statuses", ()
   state.statuses.set("z", " last  status ");
   state.statuses.set("friday", "◉ Friday speaking... 1.5×");
   state.statuses.set("ponytail", "○ 🐴 ponytail: ⚡ FULL");
-  state.statuses.set("auto-model", "routed model");
+  state.statuses.set("auto-model", "auto (easy gpt-5.6-luna)·low");
   state.statuses.set("a", "first\nstatus");
   const component = state.create();
   const lines = component.render(80);
-  assert.match(lines[1], /\?\/100k.*routed model$/);
+  assert.match(lines[1], /\?\/100k.*auto \(easy gpt-5\.6-luna\)·low$/);
   assert.deepEqual(state.colors.find(([, text]) => text === "?/100k"), ["error", "?/100k"]);
   assert.equal(lines[2], "first status ◉ 💁speaking... 1.5× 🐴 ⚡FULL last status");
   state.colors.length = 0;
   state.ctx.getContextUsage = () => ({ tokens: 0, percent: 71 });
   state.statuses.delete("auto-model");
-  assert.match(component.render(80)[1], /auto-model: 待路由$/);
+  assert.match(component.render(80)[1], /auto \(待路由\)$/);
   assert.deepEqual(state.colors.find(([, text]) => text === "0/100k"), ["warning", "0/100k"]);
 });
 
