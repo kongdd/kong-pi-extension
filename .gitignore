@@ -46,3 +46,5 @@ auto-model
 # apps
 # Track standalone Pi packages under apps.
 apps/pi-review/**/node_modules/
+*.sha256
+
