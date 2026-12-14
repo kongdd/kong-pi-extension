@@ -1,44 +1,121 @@
 import type { Message } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { createChildrenLabel, type ChildProgress } from "./children-label.ts";
 import { inboxes } from "./instructions.ts";
 
 type Child = {
 	agent: string;
 	task: string;
 	status: string;
+	terminal?: string;
+	contextPercent?: number;
+	action?: string;
+	summary?: string;
 	messages: Message[];
 	usage: { turns: number; input: number; output: number; cacheRead: number; cacheWrite: number };
 };
-type Entry = { number: number; child: Child; started?: number; ended?: number };
+type Entry = { number: number; task: string; child: Child; started?: number; ended?: number; checked?: number; warned?: boolean };
+
+function repeatedCalls(messages: Message[]) {
+	let previous: string | undefined;
+	let count = 0;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (message.role === "toolResult") continue;
+		if (message.role !== "assistant") return false;
+		const calls = message.content.filter(part => part.type === "toolCall");
+		if (!calls.length) return false;
+		const batch = JSON.stringify(calls.map(call => [call.name, call.arguments]));
+		if (previous !== undefined && previous !== batch) return false;
+		previous = batch;
+		if (++count === 5) return true;
+	}
+	return false;
+}
+const LABEL_CHILD_LIMIT = 32;
+
+export function herdrParent(mode?: ExtensionContext["mode"]) {
+	const id = process.env.HC_TERMINAL_ID;
+	return mode === "tui" && process.env.PI_LITE_WORKER !== "1" && id && /^t[0-9a-z]+$/.test(id) ? id : undefined;
+}
 
 export const short = (text: string, limit: number) => {
 	const line = text.replace(/\s+/g, " ").trim();
 	return line.length > limit ? `${line.slice(0, limit - 1)}…` : line;
 };
 
-export function lastAction(messages: Message[]) {
+function labelPreview(text: string, limit: number) {
+	const line = stripTerminalSequences(text.slice(0, 1024)).split(/[\r\n\u0085\u2028\u2029]/, 1)[0];
+	const chars = [...line.replace(/[\p{Cc}\p{Cf}\p{Cs}\s]+/gu, " ").trim()];
+	return chars.length > limit ? `${chars.slice(0, limit - 1).join("")}…` : chars.join("");
+}
+
+function lastAction(messages: Message[], preview?: typeof labelPreview) {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
 		if (message.role !== "assistant") continue;
 		for (let j = message.content.length - 1; j >= 0; j--) {
 			const part = message.content[j];
-			if (part.type === "toolCall") return `tool: ${part.name}`;
-			if (part.type === "text" && part.text.trim()) return short(part.text, 80);
+			if (part.type === "toolCall") return `tool: ${preview ? preview(part.name, 74) : part.name}`;
+			if (part.type === "text") {
+				const text = (preview ?? short)(part.text, 80);
+				if (text) return text;
+			}
 		}
 	}
 	return "—";
 }
 
-function taskLine({ number, child, started, ended }: Entry) {
-	const elapsed = started === undefined ? "—" : `${Math.max(0, Math.floor(((ended ?? Date.now()) - started) / 1000))}s`;
-	return `#${number} ${short(child.agent, 40)} | ${short(child.task, 80)} | ${child.status} | ${lastAction(child.messages)} | ${elapsed}`;
+export const childAction = (child: Child, preview?: typeof labelPreview) => {
+	const action = child.action ?? child.summary;
+	return action ? (preview ?? short)(action, 80) : lastAction(child.messages, preview);
+};
+
+function elapsed({ started, ended }: Entry) {
+	return started === undefined ? "—" : `${Math.max(0, Math.floor(((ended ?? Date.now()) - started) / 1000))}s`;
 }
 
-export function createTasksView(pi: ExtensionAPI) {
+function taskLine(entry: Entry) {
+	const { number, child } = entry;
+	return `#${number} ${short(child.agent, 40)} | ${short(child.task, 80)} | ${child.status} | ${childAction(child)} | ${elapsed(entry)}`;
+}
+
+export function createTasksView() {
+	let api: Pick<ExtensionAPI, "exec" | "sendMessage"> | undefined;
+	let ui: ExtensionContext["ui"] | undefined;
+	const receipts: Parameters<ExtensionContext["ui"]["notify"]>[] = [];
+	const warnings: string[] = [];
+	function flushNotices() {
+		if (ui) for (const receipt of receipts.splice(0)) ui.notify(...receipt);
+		if (api) for (const content of warnings.splice(0)) {
+			api.sendMessage({ customType: "subagent-loop", content, display: true }, { triggerTurn: true, deliverAs: "followUp" });
+		}
+	}
 	const tasks = new Map<string, Entry[]>();
 	let next = 1;
 	let session = 0;
-	pi.registerCommand("tasks", {
+	let label: ReturnType<typeof createChildrenLabel> | undefined;
+	const visible = () => {
+		return [...tasks.values()].flat()
+			.filter(({ child }) => child.status === "running" || child.status === "pending")
+			.sort((a, b) => Number(b.child.status === "running") - Number(a.child.status === "running") || b.number - a.number)
+			.slice(0, LABEL_CHILD_LIMIT)
+			.sort((a, b) => a.number - b.number);
+	};
+	const snapshot = (): ChildProgress[] => visible().map((entry) => ({
+		n: entry.number,
+		agent: labelPreview(entry.child.agent, 40),
+		status: entry.child.status,
+		task: labelPreview(entry.task, 80),
+		action: childAction(entry.child, labelPreview),
+		turns: entry.child.usage.turns,
+		elapsed: elapsed(entry),
+		terminal: entry.child.terminal,
+		contextPercent: entry.child.contextPercent,
+	}));
+	const changed = () => label?.changed();
+	const command: Parameters<ExtensionAPI["registerCommand"]>[1] = {
 		description: "List subagents, show usage (/tasks N), or queue an instruction (/tasks N text)",
 		handler: async (args, ctx) => {
 			const entries = [...tasks.values()].flat();
@@ -61,32 +138,82 @@ export function createTasksView(pi: ExtensionAPI) {
 			try {
 				const receipt = send(match[2]);
 				const origin = session;
-				ctx.ui.notify(`Task #${number}: queued for the next turn; current actions are not undone.`, "info");
+				ui = ctx.ui;
+				if (!receipt) {
+					ui.notify(`Task #${number}: steering sent to Pi; delivery is not confirmed.`, "info");
+					return;
+				}
+				ui.notify(`Task #${number}: queued for the next turn; current actions are not undone.`, "info");
 				void receipt.then((ok) => {
 					if (session !== origin) return;
 					const status = ok ? "instruction delivered." : "ended before delivery; use resume to retry if available.";
-					ctx.ui.notify(`Task #${number}: ${status}`, ok ? "info" : "warning");
+					receipts.push([`Task #${number}: ${status}`, ok ? "info" : "warning"]);
+					flushNotices();
 				});
 			} catch (error) {
 				ctx.ui.notify(`Task #${number}: not queued. ${String(error)}`, "warning");
 			}
 		},
-	});
+	};
 	return {
+		command,
+		attach(pi: ExtensionAPI, ctx?: { mode: ExtensionContext["mode"]; ui?: ExtensionContext["ui"] }) {
+			api = pi;
+			ui = ctx?.ui;
+			flushNotices();
+			const exec = pi.exec?.bind(pi);
+			if (!exec) return;
+			if (label) return label.attach(exec);
+			const terminal = herdrParent(ctx?.mode);
+			if (!terminal) return;
+			label = createChildrenLabel(exec, terminal, snapshot);
+			changed();
+		},
+		detach() {
+			api = undefined;
+			ui = undefined;
+			return label?.detach();
+		},
+		reference(id: string, taskIndex: number) {
+			const entry = tasks.get(id)?.[taskIndex];
+			if (label && entry) return { taskIndex, n: entry.number, ...(entry.child.terminal && { address: `terminal:${entry.child.terminal}` }) };
+		},
 		update(id: string, children: Child[]) {
 			const entries = tasks.get(id) ?? [];
 			const now = Date.now();
 			for (let i = 0; i < children.length; i++) {
 				const child = children[i];
-				const entry = entries[i] ?? { number: next++, child };
+				// Keep the unexpanded task: a chain can substitute a worker's full output.
+				const entry: Entry = entries[i] ?? { number: next++, task: child.task, child };
 				entry.child = child;
+				if (child.status === "running" && child.usage.turns >= 5 && entry.checked !== child.usage.turns) {
+					entry.checked = child.usage.turns;
+					const repeated = repeatedCalls(child.messages);
+					if (repeated && !entry.warned) {
+						warnings.push(`Task #${entry.number} (job ${id}) repeated the same tool calls for 5 turns. Check progress before intervening.`);
+						flushNotices();
+					}
+					entry.warned = repeated;
+				}
 				if (child.status === "running") entry.started ??= now;
 				else if (child.status !== "pending") entry.ended ??= now;
 				entries[i] = entry;
 			}
 			tasks.set(id, entries);
+			changed();
 		},
-		delete(id: string) { tasks.delete(id); },
-		clear() { tasks.clear(); next = 1; session++; },
+		delete(id: string) {
+			if (tasks.delete(id)) changed();
+		},
+		clear() {
+			tasks.clear();
+			next = 1;
+			session++;
+			ui = undefined;
+			receipts.length = warnings.length = 0;
+			const closing = label?.close();
+			label = undefined;
+			return closing;
+		},
 	};
 }

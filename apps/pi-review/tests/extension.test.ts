@@ -138,7 +138,7 @@ test("submit reviews the restaged fix, commits once and schedules CI", async () 
     const calls: string[] = [];
     const ctx = { ...f.ctx, async executeTool(_name: string, { agent, task }: { agent: string; task: string }) {
       calls.push(agent);
-      if (agent === "implement") {
+      if (agent === "worker") {
         writeFileSync(join(f.cwd, "file"), "fixed");
         return response("fixed", agent);
       }
@@ -159,7 +159,7 @@ test("submit reviews the restaged fix, commits once and schedules CI", async () 
     expect(f.git("status", "--short")).toBe("");
     expect(f.events).toEqual([["watch-ci:submit", { sha: result.details.commitId }]]);
     expect((await run()).details.isError).toBe(true);
-    expect(calls).toEqual(["reviewer", "implement", "reviewer"]);
+    expect(calls).toEqual(["reviewer", "worker", "reviewer"]);
   } finally { f.cleanup(); }
 }, 15_000);
 
@@ -259,7 +259,7 @@ test("submit rejects stale and changed snapshots before scheduling review", asyn
   } finally { f.cleanup(); }
 });
 
-test("dispatches reviewer and implementer against a temporary repository", async () => {
+test("dispatches reviewer and worker in the foreground against a temporary repository", async () => {
   const { cwd, tool, cleanup } = fixture();
   try {
     const calls: any[] = [];
@@ -270,8 +270,8 @@ test("dispatches reviewer and implementer against a temporary repository", async
     } };
     const result = await tool.execute("id", { task: "review changes" }, undefined, undefined, ctx);
     expect(result.details.status).toBe("pass");
-    expect(calls.map(({ name, params }) => [name, params.agent, params.cwd, params.agentScope])).toEqual([
-      ["subagent", "reviewer", cwd, "user"], ["subagent", "implement", cwd, "user"], ["subagent", "reviewer", cwd, "user"],
+    expect(calls.map(({ name, params }) => [name, params.agent, params.cwd, params.agentScope, params.background])).toEqual([
+      ["subagent", "reviewer", cwd, "user", false], ["subagent", "worker", cwd, "user", false], ["subagent", "reviewer", cwd, "user", false],
     ]);
   } finally { cleanup(); }
 });

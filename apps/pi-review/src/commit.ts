@@ -56,10 +56,14 @@ function outsideSnapshot(cwd: string, paths: ReadonlySet<string>, entries: strin
   return hash.digest("hex");
 }
 
+const operationMarkers = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG"];
+
 function state(cwd: string) {
-  for (const name of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG"]) {
-    if (existsSync(resolve(cwd, text(cwd, "rev-parse", "--git-path", name)))) throw new Error("Repository operation in progress");
-  }
+  // Resolve all markers in one call, retaining Git's linked-worktree path handling.
+  const paths = text(cwd, "rev-parse", ...operationMarkers.flatMap(name => ["--git-path", name])).split("\n");
+  // A Git directory path can itself contain a newline.
+  const markers = paths.length === operationMarkers.length ? paths : operationMarkers.map(name => text(cwd, "rev-parse", "--git-path", name));
+  if (markers.some(path => existsSync(resolve(cwd, path)))) throw new Error("Repository operation in progress");
   const ref = text(cwd, "symbolic-ref", "-q", "HEAD");
   if (!ref.startsWith("refs/heads/")) throw new Error("HEAD must point to a branch");
   git(cwd, ["check-ref-format", ref]);

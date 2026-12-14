@@ -5,13 +5,13 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 // Loaded only in a worker. Stop after its tool results have been persisted.
 export default function (pi: ExtensionAPI) {
-	const limit = Number(process.env.PI_LITE_MAX_TURNS);
+	const limit = process.env.PI_LITE_MAX_TURNS === undefined ? Infinity : Number(process.env.PI_LITE_MAX_TURNS);
 	const marker = process.env.PI_LITE_LIMIT_MARKER;
 	let sent = Number(process.env.PI_LITE_NOTE_OFFSET) || 0;
 	delete process.env.PI_LITE_NOTE_OFFSET;
 	delete process.env.PI_LITE_MAX_TURNS;
 	delete process.env.PI_LITE_LIMIT_MARKER;
-	if (!marker || !Number.isSafeInteger(limit) || limit < 1) return;
+	if (!marker) return;
 	let turns = 0;
 	const takeNotes = () => {
 		const notes = readInstructions(dirname(marker), sent);

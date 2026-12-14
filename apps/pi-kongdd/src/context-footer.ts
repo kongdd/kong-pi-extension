@@ -86,9 +86,14 @@ export default function contextFooter(pi: ExtensionAPI): void {
         invalidate() {},
         render(width: number): string[] {
           let cost = 0;
+          let subCost = 0;
           let cacheHit: number | undefined;
 
           for (const entry of ctx.sessionManager.getEntries()) {
+            if (entry.type === "custom" && entry.customType === "subagent-cost") {
+              if (typeof entry.data === "number" && Number.isFinite(entry.data) && entry.data > 0) subCost += entry.data;
+              continue;
+            }
             if (entry.type !== "message" || entry.message.role !== "assistant") continue;
             const usage = entry.message.usage;
             cost += usage.cost.total;
@@ -99,6 +104,7 @@ export default function contextFooter(pi: ExtensionAPI): void {
           const stats: string[] = [];
           if (cacheHit !== undefined) stats.push(`CH${cacheHit.toFixed(1)}%`);
           if (cost) stats.push(`$${cost.toFixed(3)}`);
+          if (subCost) stats.push(`(+$${subCost.toFixed(3)})`);
 
           const usage = ctx.getContextUsage();
           const used = usage?.tokens == null ? "?" : formatTokens(usage.tokens);

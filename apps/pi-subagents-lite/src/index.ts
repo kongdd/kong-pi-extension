@@ -9,7 +9,7 @@
  *   - Parallel: { tasks: [{ agent: "name", task: "..." }, ...] }
  *   - Chain: { chain: [{ agent: "name", task: "... {previous} ..." }, ...] }
  *
- * Uses JSON mode to capture structured output from subagents.
+ * Uses a native Pi terminal for Herdr background work, otherwise JSON mode.
  */
 
 import { spawn } from "node:child_process";
@@ -25,6 +25,7 @@ import {
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	type ExtensionAPI,
+	type ExtensionContext,
 	formatReadLineRange,
 	getAgentDir,
 	getMarkdownTheme,
@@ -33,18 +34,23 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { modelSettingsCommand } from "./model-settings.ts";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
-import { instructionType, openInbox } from "./instructions.ts";
-import { createTasksView, lastAction, short } from "./tasks-view.ts";
+import { createChildNotifications } from "./child-notifications.ts";
+import { inboxes, instructionType, openInbox } from "./instructions.ts";
+import { createBridge, type WorkerEvent } from "./native-bridge.ts";
+import { closeTerminal, launchTerminal } from "./native-terminal.ts";
+import { getPiInvocation } from "./pi-invocation.ts";
+import { childAction, createTasksView, herdrParent, short } from "./tasks-view.ts";
 
-const MAX_PARALLEL_TASKS = 8;
-const MAX_CONCURRENCY = 4;
+const MAX_CONCURRENCY = 16;
 const SNAPSHOT_BUDGET = 8 * 1024 * 1024;
 const HISTORY_BUDGET = 16 * 1024 * 1024;
 const STDERR_LIMIT = 64 * 1024;
 const COLLAPSED_ITEM_COUNT = 10;
 const PER_TASK_OUTPUT_CAP = 50 * 1024;
 const TRUNCATION_NOTICE_RESERVE = 256;
+const RELOAD_GRACE_MS = 30_000;
 
 function formatTokens(count: number): string {
 	if (count < 1000) return count.toString();
@@ -173,6 +179,11 @@ interface SingleResult {
 	step?: number;
 	resumeId?: string;
 	resumeUnavailable?: "expired" | "too_large";
+	terminal?: string;
+	contextPercent?: number;
+	action?: string;
+	summary?: string;
+	cleanupWarning?: string;
 }
 
 interface SubagentDetails {
@@ -180,6 +191,8 @@ interface SubagentDetails {
 	results: SingleResult[];
 	isError: boolean;
 }
+
+type Snapshot = { bytes: Buffer; start: number; jobId?: string; taskIndex?: number; resumeIds: string[] };
 
 function getFinalOutput(messages: Message[]): string {
 	for (let i = messages.length - 1; i >= 0; i--) {
@@ -191,6 +204,8 @@ function getFinalOutput(messages: Message[]): string {
 	}
 	return "";
 }
+
+const finalOutput = (result: SingleResult) => result.summary ?? getFinalOutput(result.messages);
 
 function isFailedResult(result: SingleResult): boolean {
 	return result.status === "failed" || result.status === "aborted" || result.status === "skipped";
@@ -209,7 +224,7 @@ function getFailureEvidence(result: SingleResult): string {
 	add("Error", result.errorMessage);
 	add("Signal", result.terminationSignal);
 	add("stderr", result.stderr);
-	add("Assistant output", getFinalOutput(result.messages));
+	add("Assistant output", finalOutput(result));
 	return evidence.join("\n\n") || "(no output)";
 }
 
@@ -218,14 +233,14 @@ function getFailureSummary(result: SingleResult): string {
 		result.errorMessage?.trim() ||
 		(result.terminationSignal ? `Terminated by signal ${result.terminationSignal}` : "") ||
 		result.stderr.trim() ||
-		getFinalOutput(result.messages) ||
+		finalOutput(result) ||
 		"(no output)"
 	);
 }
 
 function getResultOutput(result: SingleResult): string {
-	if (result.status === "partial") return `[partial] ${result.errorMessage}.\n${getFinalOutput(result.messages) || lastAction(result.messages)}`;
-	return isFailedResult(result) ? getFailureEvidence(result) : getFinalOutput(result.messages) || "(no output)";
+	if (result.status === "partial") return `[partial] ${result.errorMessage}.\n${finalOutput(result) || childAction(result)}`;
+	return isFailedResult(result) ? getFailureEvidence(result) : finalOutput(result) || "(no output)";
 }
 
 function truncateParallelOutput(output: string): string {
@@ -264,56 +279,6 @@ function getDisplayItems(messages: Message[]): DisplayItem[] {
 		}
 	}
 	return items;
-}
-
-async function mapWithConcurrencyLimit<TIn, TOut>(
-	items: TIn[],
-	concurrency: number,
-	fn: (item: TIn, index: number, signal: AbortSignal) => Promise<TOut>,
-): Promise<TOut[]> {
-	if (items.length === 0) return [];
-	const limit = Math.max(1, Math.min(concurrency, items.length));
-	const results: TOut[] = new Array(items.length);
-	let nextIndex = 0;
-	const controller = new AbortController();
-	let failure: { error: unknown } | undefined;
-	const workers = new Array(limit).fill(null).map(async () => {
-		try {
-			while (!controller.signal.aborted) {
-				const current = nextIndex++;
-				if (current >= items.length) return;
-				results[current] = await fn(items[current], current, controller.signal);
-			}
-		} catch (error) {
-			if (!failure) {
-				failure = { error };
-				controller.abort();
-			}
-		}
-	});
-	await Promise.all(workers);
-	if (failure) throw failure.error;
-	return results;
-}
-
-function getPiInvocation(args: string[]): { command: string; args: string[] } {
-	const currentScript = process.argv[1];
-	// Bun-compiled binaries report their embedded entry as argv[1]: "/$bunfs/root/..." on
-	// POSIX and "B:/~BUN/root/..." on Windows. fs.existsSync() resolves these inside Bun.
-	const isBunVirtualScript =
-		currentScript !== undefined &&
-		(currentScript.startsWith("/$bunfs/root/") || /^[A-Za-z]:[\\/]~BUN[\\/]root[\\/]/.test(currentScript));
-	if (currentScript && !isBunVirtualScript && fs.existsSync(currentScript)) {
-		return { command: process.execPath, args: [currentScript, ...args] };
-	}
-
-	const execName = path.basename(process.execPath).toLowerCase();
-	const isGenericRuntime = /^(node|bun)(\.exe)?$/.test(execName);
-	if (!isGenericRuntime) {
-		return { command: process.execPath, args };
-	}
-
-	return { command: "pi", args };
 }
 
 type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
@@ -397,7 +362,7 @@ async function runSingleAgentUnrestricted(
 		);
 	}
 
-	if (!Number.isSafeInteger(agent.maxTurns) || agent.maxTurns < 1) {
+	if (agent.maxTurns !== undefined && (!Number.isSafeInteger(agent.maxTurns) || agent.maxTurns < 1)) {
 		return createUnstartedResult(agentName, task, step, "failed", `Invalid maxTurns in ${agent.filePath}: expected a positive integer.`);
 	}
 	const args: string[] = ["--mode", "json", "-p"];
@@ -562,7 +527,8 @@ async function runSingleAgentUnrestricted(
 				proc = spawn(invocation.command, invocation.args, {
 					env: {
 						...process.env,
-						PI_LITE_MAX_TURNS: String(agent.maxTurns),
+						PI_LITE_WORKER: "1",
+						PI_LITE_MAX_TURNS: agent.maxTurns?.toString(),
 						PI_LITE_LIMIT_MARKER: marker,
 						PI_LITE_NOTE_OFFSET: String(inbox.confirmed),
 					},
@@ -702,7 +668,7 @@ const AgentScopeSchema = Type.Enum(["user", "project", "both"], {
 
 const SubagentParams = Type.Object({
 	resume: Type.Optional(Type.String({ description: "Continue a saved child with resumeId + task; same role and working directory." })),
-	background: Type.Optional(Type.Boolean({ description: "Return immediately and query progress with subagent_status." })),
+	background: Type.Optional(Type.Boolean({ description: "Defaults to true in TUI/RPC. Return a job ID immediately and notify the master as each child finishes. Set false to wait." })),
 	agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
 	task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
 	tasks: Type.Optional(Type.Array(TaskItem, { description: "Array of {agent, task} for parallel execution" })),
@@ -714,7 +680,231 @@ const SubagentParams = Type.Object({
 	cwd: Type.Optional(Type.String({ description: "Working directory for the agent process (single mode)" })),
 });
 
-export default function (pi: ExtensionAPI) {
+type NativeDispatch = {
+	createBridge: typeof createBridge;
+	launchTerminal: typeof launchTerminal;
+	closeTerminal: typeof closeTerminal;
+	replyTimeoutMs?: number;
+};
+
+async function runNativeAgent(
+	native: NativeDispatch,
+	openBridges: Set<() => Promise<void>>,
+	parent: string,
+	defaults: DispatchDefaults,
+	{ agent, cwd }: ResolvedAgent,
+	agentName: string,
+	task: string,
+	step: number | undefined,
+	signal: AbortSignal | undefined,
+	onUpdate: OnUpdateCallback | undefined,
+	makeDetails: (results: SingleResult[]) => SubagentDetails,
+): Promise<SingleResult> {
+	if (!agent || signal?.aborted) return createUnstartedResult(agentName, task, step, "skipped", "Canceled before starting");
+	const result = createUnstartedResult(agentName, task, step, "pending");
+	const model = agent.model ?? defaults.model;
+	Object.assign(result, { agentSource: agent.source, model, status: "running", action: "Starting Pi" });
+	const publish = () => onUpdate?.({
+		content: [{ type: "text", text: result.action ?? result.summary ?? result.status }],
+		details: makeDetails([result]),
+	});
+	const id = randomUUID();
+	const done = Promise.withResolvers<void>();
+	let bridge: Awaited<ReturnType<typeof createBridge>> | undefined;
+	let terminal: string | undefined;
+	let connected = false;
+	let sent = false;
+	let accepted = false;
+	let ownership: "takeover" | "release" | undefined;
+	let finished = false;
+	let confirmed = false;
+	let finalizing = false;
+	let exiting = false;
+	let requested = false;
+	let reclaiming: Promise<void> | undefined;
+	let closing: Promise<void> | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const clearDeadline = () => { clearTimeout(timer); timer = undefined; };
+	const finish = (status: "completed" | "failed" | "aborted", reason?: string) => {
+		if (finished) return;
+		finished = true;
+		clearDeadline();
+		inboxes.delete(result);
+		delete result.terminal;
+		delete result.action;
+		result.status = status;
+		result.errorMessage = reason;
+		done.resolve();
+		publish();
+	};
+	const deadline = (reason: string) => {
+		if (finished || timer) return;
+		timer = setTimeout(() => finish(signal?.aborted ? "aborted" : "failed", reason), native.replyTimeoutMs ?? 5000);
+	};
+	const closeBridge = () => closing ??= (async () => {
+		try { await bridge?.close(); }
+		catch (error) {
+			result.cleanupWarning = [result.cleanupWarning, `Could not close worker bridge: ${short(String(error), 240)}`].filter(Boolean).join("\n");
+		} finally { openBridges.delete(disposeBridge); }
+	})();
+	const disposeBridge = async () => {
+		await reclaiming;
+		await closeBridge();
+	};
+	const retire = () => {
+		if (!finalizing || !terminal || !bridge || closing) return;
+		if (!exiting && !requested) {
+			if (!connected || ownership === "takeover" || (!confirmed && ownership !== "release")) return;
+			try {
+				bridge.send({ type: "shutdown", id: ownership === "release" ? terminal : id });
+				requested = true;
+			} catch (error) {
+				result.cleanupWarning = `Could not request Pi shutdown for terminal:${terminal}: ${short(String(error), 240)}`;
+				return;
+			}
+		}
+		// A shutdown request is not proof of exit. Herdr may remove only a verified finished child.
+		const address = terminal;
+		const dir = bridge.dir;
+		const issuedBeforeExit = !exiting;
+		return reclaiming ??= native.closeTerminal(parent, address, dir)
+			.catch((error) => {
+				// A quit receipt arriving during the first probe warrants a fresh wait for Herdr.
+				if (issuedBeforeExit && exiting) return native.closeTerminal(parent, address, dir);
+				throw error;
+			}).then(closeBridge, (error) => {
+				result.cleanupWarning = `Could not reclaim terminal:${address}: ${short(String(error), 240)}`;
+			}).finally(() => { reclaiming = undefined; });
+	};
+	const onEvent = (event: WorkerEvent) => {
+		if (event.type === "disconnected") {
+			connected = false;
+			requested = false;
+			if (sent && !finished) {
+				result.action = "Disconnected; waiting for worker";
+				deadline("Worker disconnected; task was not sent again");
+				publish();
+			}
+			return;
+		}
+		if (event.type === "reconnected") {
+			connected = true;
+			return; // Connection alone is not proof that this task is still running.
+		}
+		if (event.type === "takeover" && (event.id === id || event.id === terminal)) {
+			ownership = "takeover";
+			requested = false;
+			finish("aborted", "User took over the Pi terminal");
+			return;
+		}
+		if (event.id === terminal && event.type === "release") {
+			connected = true;
+			ownership = "release";
+			requested = false;
+			void retire();
+			return;
+		}
+		if (event.id === terminal && event.type === "exiting") {
+			exiting = true;
+			finish("aborted", "Pi worker exited");
+			void retire();
+			return;
+		}
+		if (event.id !== id || !sent) return;
+		if (finished) {
+			if (confirmed && event.type === "result" && event.status) void retire();
+			return;
+		}
+		if (event.type === "progress" || (event.type === "result" && event.status)) {
+			if (event.contextPercent === undefined) delete result.contextPercent;
+			else result.contextPercent = event.contextPercent;
+		}
+		if (event.type === "accepted" || event.type === "progress") {
+			accepted = true;
+			if (!signal?.aborted) clearDeadline();
+			result.usage.turns = Math.max(result.usage.turns, event.turns ?? 0);
+			result.action = signal?.aborted ? "Cancel requested" : event.text || "Running";
+			publish();
+		} else if (event.type === "result" && event.status) {
+			confirmed = true;
+			result.usage.cost = event.cost ?? 0;
+			result.usage.turns = Math.max(result.usage.turns, event.turns ?? 0);
+			if (event.status === "completed") result.summary = event.text ?? "";
+			finish(event.status, event.status === "completed" ? undefined : event.text);
+		} else if (event.type === "rejected") {
+			if (!accepted) finish(signal?.aborted ? "aborted" : "failed", event.text || "Worker rejected the task");
+			else {
+				result.action = event.text || "Worker rejected a command";
+				publish();
+			}
+		}
+	};
+	const cancel = () => {
+		if (!sent || finished) return;
+		clearDeadline();
+		deadline("Worker did not confirm cancellation");
+		if (connected) {
+			try { bridge!.send({ type: "cancel", id }); } catch { /* Wait for a result, never replay. */ }
+		}
+		if (!finished) {
+			result.action = "Cancel requested";
+			publish();
+		}
+	};
+
+	try {
+		publish();
+		bridge = await native.createBridge(onEvent);
+		if (signal?.aborted) {
+			finish("aborted", "Canceled before launch");
+			return result;
+		}
+		const address = await native.launchTerminal({
+			parent, dir: bridge.dir, cwd, model, thinkingLevel: agent.model ? undefined : defaults.thinkingLevel,
+			agent: { name: agent.name, systemPrompt: agent.systemPrompt, tools: agent.tools },
+		});
+		if (!/^t[0-9a-z]+$/.test(address) || address === parent) throw new Error("Invalid Herdr child terminal address");
+		terminal = address;
+		openBridges.add(disposeBridge);
+		connected = true;
+		try { await bridge.bind(terminal); }
+		catch (error) { connected = false; throw error; }
+		if (finished) return result;
+		if (signal?.aborted) {
+			finish("aborted", "Canceled before dispatch");
+			return result;
+		}
+		result.terminal = terminal;
+		result.action = "Waiting for worker to accept task";
+		inboxes.set(result, (text) => {
+			if (!connected || !accepted || signal?.aborted) throw new Error("Pi worker is not ready for steering.");
+			bridge!.send({ type: "steer", id, text });
+		});
+		signal?.addEventListener("abort", cancel, { once: true });
+		ownership = undefined;
+		sent = true;
+		deadline("Worker did not acknowledge the task");
+		bridge.send({ type: "task", id, text: task });
+		publish();
+		await done.promise;
+	} catch (error) {
+		finish(signal?.aborted ? "aborted" : "failed", String(error));
+	} finally {
+		signal?.removeEventListener("abort", cancel);
+		if (!terminal) await closeBridge();
+		else {
+			// Keep the socket and ownership record available for /release even after the job ends.
+			finalizing = true;
+			const cleanup = retire();
+			if (cleanup) await cleanup;
+			else result.cleanupWarning ??= `Kept terminal:${terminal}; ${ownership === "takeover" ? "user took over" : "worker did not confirm it was safe to close"}.`;
+		}
+	}
+	return result;
+}
+
+function createRuntime(native: NativeDispatch) {
+	const openBridges = new Set<() => Promise<void>>();
 	let active = 0;
 	const queue: Array<() => void> = [];
 	const release = () => {
@@ -723,7 +913,7 @@ export default function (pi: ExtensionAPI) {
 		else active--;
 	};
 
-	const runSingleAgent = async (...args: Parameters<typeof runSingleAgentUnrestricted>): Promise<SingleResult> => {
+	const runSingleAgent = async (parent: string | undefined, ...args: Parameters<typeof runSingleAgentUnrestricted>): Promise<SingleResult> => {
 		const signal = args[5];
 		let acquired = false;
 		if (active >= MAX_CONCURRENCY && !signal?.aborted) {
@@ -750,7 +940,17 @@ export default function (pi: ExtensionAPI) {
 			return createUnstartedResult(args[2], args[3], args[4], "skipped", "Canceled before starting");
 		}
 		try {
-			return await runSingleAgentUnrestricted(...args);
+			const [defaults, { agent }] = args;
+			// Checkpoints and hard turn budgets belong to the JSON transport.
+			const generation = sessionGeneration;
+			const result = parent && agent && !defaults.previous && agent.maxTurns === undefined && agent.tools !== null
+				? await runNativeAgent(native, openBridges, parent, ...args)
+				: await runSingleAgentUnrestricted(...args);
+			if (generation === sessionGeneration && result.usage.cost > 0) {
+				pendingCost += result.usage.cost;
+				flushCost();
+			}
+			return result;
 		} finally {
 			release();
 		}
@@ -778,8 +978,8 @@ export default function (pi: ExtensionAPI) {
 	};
 	const resumeInfo = (result?: SingleResult) => result?.resumeId ? { resumeId: result.resumeId } :
 		result?.resumeUnavailable ? { resumeUnavailable: result.resumeUnavailable } : {};
-	const tasksView = createTasksView(pi);
-	type Snapshot = { bytes: Buffer; start: number; jobId?: string; taskIndex?: number; resumeIds: string[] };
+	const tasksView = createTasksView();
+	const childNotifications = createChildNotifications(enqueueNotification, tasksView.reference);
 	const snapshots = new Map<string, Snapshot>();
 	const jobs = new Map<string, {
 		controller: AbortController;
@@ -799,6 +999,7 @@ export default function (pi: ExtensionAPI) {
 		history.delete(id);
 		jobs.delete(id);
 		tasksView.delete(id);
+		childNotifications.clearJob(id);
 		for (const [token, snapshot] of snapshots) {
 			if (snapshot.jobId === id) snapshots.delete(token);
 		}
@@ -830,29 +1031,133 @@ export default function (pi: ExtensionAPI) {
 			const child = job.details.results[0];
 			if (job.details.mode !== "single" || !child) return "In progress";
 			if (child.status === "pending") return "Queued";
-			const action = lastAction(child.messages);
+			const action = childAction(child);
 			return action === "—" ? "Running" : action;
 		}
 		if (job.details.mode === "parallel") return `${job.details.results.length}/${job.details.results.length} completed`;
 		const last = job.details.results.at(-1);
-		return concise(last ? getFinalOutput(last.messages) || "(no output)" : job.output || "(no output)");
+		return concise(last ? finalOutput(last) || "(no output)" : job.output || "(no output)");
 	};
+	// One receipt per finished dispatch, independent of progress updates and job retention.
+	let pendingCost = 0;
+	let appendEntry: ExtensionAPI["appendEntry"] | undefined;
+	function flushCost() {
+		if (!appendEntry || !pendingCost) return;
+		appendEntry("subagent-cost", pendingCost);
+		pendingCost = 0;
+	}
+	let sendMessage: ExtensionAPI["sendMessage"] | undefined;
 	let notificationTimer: ReturnType<typeof setTimeout> | undefined;
 	const notifications: string[] = [];
-	pi.on("session_shutdown", async () => {
-		if (notificationTimer) clearTimeout(notificationTimer);
+	const pauseNotifications = () => {
+		clearTimeout(notificationTimer);
 		notificationTimer = undefined;
-		notifications.length = 0;
-		sessionGeneration++;
-		checkpoints.clear();
-		snapshots.clear();
-		history.clear();
-		historyBytes = 0;
-		tasksView.clear();
-		const active = [...jobs.values()];
-		jobs.clear();
-		for (const job of active) job.controller.abort();
-		await Promise.all(active.map((job) => job.completion));
+	};
+	const scheduleNotifications = () => {
+		if (!sendMessage || !notifications.length || notificationTimer) return;
+		notificationTimer = setTimeout(() => {
+			notificationTimer = undefined;
+			sendMessage?.({
+				customType: "subagent-completion",
+				content: notifications.splice(0).join("\n"),
+				display: true,
+			}, { triggerTurn: true, deliverAs: "followUp" });
+		}, 100);
+	};
+	function enqueueNotification(text: string) {
+		notifications.push(text);
+		scheduleNotifications();
+	}
+	return {
+		jobs, snapshots, checkpoints, tasksView, runSingleAgent, saveCheckpoint, refreshResume, resumeInfo,
+		clearJob, retainFinished, conclusion, concise, childNotifications, enqueueNotification,
+		get generation() { return sessionGeneration; },
+		attach(pi: ExtensionAPI, ctx?: ExtensionContext, dispatch = native) {
+			// New launches use the new module; in-flight workers keep their original transport.
+			native = dispatch;
+			appendEntry = pi.appendEntry?.bind(pi);
+			flushCost();
+			sendMessage = pi.sendMessage?.bind(pi);
+			tasksView.attach(pi, ctx);
+			scheduleNotifications();
+		},
+		detach() {
+			appendEntry = undefined;
+			sendMessage = undefined;
+			pauseNotifications();
+			return tasksView.detach();
+		},
+		async close() {
+			pauseNotifications();
+			notifications.length = 0;
+			childNotifications.clear();
+			sessionGeneration++;
+			checkpoints.clear();
+			snapshots.clear();
+			history.clear();
+			historyBytes = 0;
+			const clearTasks = tasksView.clear();
+			const active = [...jobs.values()];
+			jobs.clear();
+			for (const job of active) job.controller.abort();
+			await Promise.all([clearTasks, ...active.map((job) => job.completion)]);
+			await Promise.all([...openBridges].map((close) => close()));
+		},
+	};
+}
+
+type Runtime = ReturnType<typeof createRuntime>;
+type Session = ExtensionContext["sessionManager"];
+type Handoff = { runtime: Runtime; id: string; timer: ReturnType<typeof setTimeout> };
+// Pi passes the same manager object on reload, but creates a fresh runner and module copy.
+const handoffKey = Symbol.for("pi-subagents-lite.reload.v1");
+const globals = globalThis as typeof globalThis & { [handoffKey]?: WeakMap<Session, Handoff> };
+const handoffs = globals[handoffKey] ??= new WeakMap();
+
+function takeHandoff(session: Session) {
+	const handoff = handoffs.get(session);
+	if (!handoff) return;
+	handoffs.delete(session);
+	clearTimeout(handoff.timer);
+	return handoff;
+}
+
+export default function (pi: ExtensionAPI, native: NativeDispatch = { createBridge, launchTerminal, closeTerminal }) {
+	let runtime = createRuntime(native);
+	runtime.attach(pi);
+	let session: { manager: Session; id: string } | undefined;
+	let retired = false;
+	let bindingVersion = 0;
+	pi.on("session_start", async (event, ctx) => {
+		const manager = ctx.sessionManager;
+		session = manager && { manager, id: manager.getSessionId() };
+		const previous = manager && takeHandoff(manager);
+		if (previous && event.reason === "reload" && previous.id === session?.id) runtime = previous.runtime;
+		else if (previous) await previous.runtime.close();
+		runtime.attach(pi, ctx, native);
+	});
+	pi.on("session_shutdown", async (event) => {
+		if (retired) return;
+		bindingVersion++;
+		if (event.reason !== "reload" || !session) return runtime.close();
+		retired = true;
+		const { manager, id } = session;
+		session = undefined;
+		await runtime.detach();
+		await takeHandoff(manager)?.runtime.close();
+		// Bound orphaned work if reload fails or the extension was removed.
+		const timer = setTimeout(() => {
+			if (handoffs.get(manager)?.timer === timer) void takeHandoff(manager)?.runtime.close();
+		}, RELOAD_GRACE_MS);
+		timer.unref();
+		handoffs.set(manager, { runtime, id, timer });
+	});
+	pi.registerCommand("subagents", modelSettingsCommand);
+	pi.registerCommand("tasks", {
+		description: runtime.tasksView.command.description,
+		async handler(args, ctx) {
+			if (!retired) await runtime.tasksView.command.handler(args, ctx);
+		},
 	});
 
 	pi.registerTool({
@@ -871,6 +1176,8 @@ export default function (pi: ExtensionAPI) {
 			const statusText = (text: string, details?: unknown): AgentToolResult<unknown> => ({
 				content: [{ type: "text", text }], details,
 			});
+			if (retired) return statusText("Use the reloaded subagent extension.");
+			const { checkpoints, snapshots, jobs, tasksView, clearJob, refreshResume, resumeInfo, concise, conclusion } = runtime;
 			if (params.snapshot !== undefined && (params.offset === undefined || params.offset === 0 || params.clear || params.cancel)) {
 				return statusText("A snapshot requires a nonzero offset and cannot be combined with cancel or clear.");
 			}
@@ -949,12 +1256,12 @@ export default function (pi: ExtensionAPI) {
 			if (!params.id) {
 				if (params.offset !== undefined) {
 					return respond([...jobs].map(([id, job]) => ({
-						id, status: job.status, results: job.details.results.map(({ agent, status, step }) => ({ agent, status, step })),
+						id, status: job.status, results: job.details.results.map(({ agent, status, step }, i) => ({ agent, status, step, ...tasksView.reference(id, i) })),
 					})));
 				}
 				const newest = [...jobs].reverse();
 				const visible = [
-					...newest.filter(([, job]) => job.status === "running").slice(0, 10),
+					...newest.filter(([, job]) => job.status === "running").slice(0, MAX_CONCURRENCY),
 					...newest.filter(([, job]) => job.status !== "running").slice(0, 5),
 				];
 				const summary: unknown[] = visible.map(([id, job]) => ({ id, status: job.status, conclusion: conclusion(job) }));
@@ -970,14 +1277,24 @@ export default function (pi: ExtensionAPI) {
 				}
 				const result = job.details.results[params.taskIndex];
 				refreshResume(result);
-				return respond(result, { agent: concise(result.agent), status: result.status, ...resumeInfo(result), conclusion: concise(isFailedResult(result) ? getFailureSummary(result) : result.status === "partial" ? getResultOutput(result) : getFinalOutput(result.messages) || (result.status === "completed" ? "(no output)" : "In progress")) }, [result]);
+				const output = isFailedResult(result) ? getFailureSummary(result) : result.status === "partial" ? getResultOutput(result) : finalOutput(result);
+				return respond(result, {
+					...tasksView.reference(params.id, params.taskIndex), agent: concise(result.agent), status: result.status,
+					...resumeInfo(result), conclusion: concise(output || (result.status === "completed" ? "(no output)" : "In progress")),
+				}, [result]);
 			}
 			job.details.results.forEach(refreshResume);
 			const details = { id: params.id, status: job.status, cancelRequested: job.controller.signal.aborted, output: job.output, ...job.details };
-			const children = job.details.results.length > 1
-				? job.details.results.map((child) => ({ agent: short(child.agent, 40), task: short(child.task, 80), status: child.status, action: lastAction(child.messages), ...resumeInfo(child) }))
-				: undefined;
-			return respond(details, { id: params.id, status: job.status, cancelRequested: job.controller.signal.aborted, conclusion: conclusion(job), ...(children ? { children } : resumeInfo(job.details.results[0])) }, job.details.results);
+			const single = job.details.results.length === 1;
+			const children = !single || tasksView.reference(params.id, 0)
+				? job.details.results.map((child, i) => ({
+					...tasksView.reference(params.id!, i), agent: short(child.agent, 40), task: short(child.task, 80),
+					status: child.status, action: childAction(child), ...resumeInfo(child),
+				})) : undefined;
+			return respond(details, {
+				id: params.id, status: job.status, cancelRequested: job.controller.signal.aborted, conclusion: conclusion(job),
+				...(children && { children }), ...(single && resumeInfo(job.details.results[0])),
+			}, job.details.results);
 		},
 	});
 
@@ -999,8 +1316,15 @@ export default function (pi: ExtensionAPI) {
 		].join(" "),
 		parameters: SubagentParams,
 
-		async execute(_toolCallId, params, signal, onUpdate, ctx) {
-			const generation = sessionGeneration;
+		async execute(_toolCallId, params, signal, onUpdate, ctx): Promise<AgentToolResult<SubagentDetails>> {
+			if (retired) return {
+				content: [{ type: "text", text: "Use the reloaded subagent extension." }],
+				details: { mode: "single", results: [], isError: true },
+			};
+			const current = runtime;
+			const binding = bindingVersion;
+			const generation = current.generation;
+			const { checkpoints, jobs, tasksView, runSingleAgent, saveCheckpoint, refreshResume, retainFinished, childNotifications, enqueueNotification } = current;
 			const previous = params.resume ? checkpoints.get(params.resume) : undefined;
 			if (params.resume !== undefined) {
 				const invalidResume = (text: string): AgentToolResult<SubagentDetails> => ({
@@ -1014,7 +1338,7 @@ export default function (pi: ExtensionAPI) {
 			}
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const dispatchDefaults: DispatchDefaults = {
-				previous, save: (checkpoint) => generation === sessionGeneration ? saveCheckpoint(checkpoint) : undefined,
+				previous, save: (checkpoint) => generation === current.generation ? saveCheckpoint(checkpoint) : undefined,
 				model: previous?.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
 				thinkingLevel: previous ? previous.thinkingLevel : ctx.thinkingLevel,
 			};
@@ -1101,15 +1425,17 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 
-			if (generation !== sessionGeneration) return { content: [{ type: "text", text: "Canceled: session ended before dispatch." }], details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single", true)([]) };
+			if (binding !== bindingVersion) return { content: [{ type: "text", text: "Canceled: session ended before dispatch." }], details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single", true)([]) };
 
-			if (params.tasks && params.tasks.length > MAX_PARALLEL_TASKS) {
+			if (params.tasks && params.tasks.length > MAX_CONCURRENCY) {
 				return {
-					content: [{ type: "text", text: `Too many parallel tasks (${params.tasks.length}). Max is ${MAX_PARALLEL_TASKS}.` }],
+					content: [{ type: "text", text: `Too many parallel tasks (${params.tasks.length}). Max is ${MAX_CONCURRENCY}.` }],
 					details: makeDetails("parallel", true)([]),
 				};
 			}
 
+			const background = params.background ?? (ctx.mode === "tui" || ctx.mode === "rpc");
+			const parent = background ? herdrParent(ctx.mode) : undefined;
 			const run = async (signal: AbortSignal | undefined, onUpdate: OnUpdateCallback | undefined): Promise<AgentToolResult<SubagentDetails>> => {
 				if (params.chain && params.chain.length > 0) {
 					const results: SingleResult[] = [];
@@ -1135,7 +1461,7 @@ export default function (pi: ExtensionAPI) {
 							: undefined;
 
 						const result = await runSingleAgent(
-							dispatchDefaults,
+							parent, dispatchDefaults,
 							resolvedChain[i],
 							step.agent,
 							taskWithContext,
@@ -1144,6 +1470,8 @@ export default function (pi: ExtensionAPI) {
 							chainUpdate,
 							makeDetails("chain"),
 						);
+						// Publish the finished row even if the next step must wait for a slot.
+						chainUpdate?.({ content: [{ type: "text", text: truncateModelOutput(getResultOutput(result)) }], details: makeDetails("chain")([result]) });
 						results.push(result);
 
 						if (isFailedResult(result) || result.status === "partial") {
@@ -1163,13 +1491,13 @@ export default function (pi: ExtensionAPI) {
 								details,
 							};
 						}
-						previousOutput = getFinalOutput(result.messages);
+						previousOutput = finalOutput(result);
 					}
 					return {
 						content: [
 							{
 								type: "text",
-								text: truncateModelOutput(getFinalOutput(results[results.length - 1].messages) || "(no output)"),
+								text: truncateModelOutput(finalOutput(results[results.length - 1]) || "(no output)"),
 							},
 						],
 						details: makeDetails("chain")(results),
@@ -1211,14 +1539,16 @@ export default function (pi: ExtensionAPI) {
 						}
 					};
 
-					const results = await mapWithConcurrencyLimit(params.tasks, MAX_CONCURRENCY, async (t, index, workerSignal) => {
+					const controller = new AbortController();
+					const batchSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+					const pending = params.tasks.map(async (task, index) => {
 						const result = await runSingleAgent(
-							dispatchDefaults,
+							parent, dispatchDefaults,
 							resolvedTasks[index],
-							t.agent,
-							t.task,
+							task.agent,
+							task.task,
 							undefined,
-							signal ? AbortSignal.any([signal, workerSignal]) : workerSignal,
+							batchSignal,
 							// Per-task update callback
 							(partial) => {
 								if (partial.details?.results[0]) {
@@ -1231,6 +1561,11 @@ export default function (pi: ExtensionAPI) {
 						allResults[index] = result;
 						emitParallelUpdate();
 						return result;
+					});
+					const results = await Promise.all(pending).catch(async (error) => {
+						controller.abort();
+						await Promise.allSettled(pending);
+						throw error;
 					});
 
 					const successCount = results.filter((r) => r.status === "completed").length;
@@ -1255,7 +1590,7 @@ export default function (pi: ExtensionAPI) {
 
 				if (params.agent && params.task && resolvedSingle) {
 					const result = await runSingleAgent(
-						dispatchDefaults,
+						parent, dispatchDefaults,
 						resolvedSingle,
 						params.agent,
 						params.task,
@@ -1280,7 +1615,7 @@ export default function (pi: ExtensionAPI) {
 						content: [
 							{
 								type: "text",
-								text: truncateModelOutput(getFinalOutput(result.messages) || "(no output)"),
+								text: truncateModelOutput(finalOutput(result) || "(no output)"),
 							},
 						],
 						details: makeDetails("single")([result]),
@@ -1294,7 +1629,7 @@ export default function (pi: ExtensionAPI) {
 				};
 			};
 
-			if (!params.background) {
+			if (!background) {
 				const id = randomUUID();
 				const items = hasChain ? params.chain! : hasTasks ? params.tasks! : [{ agent: params.agent!, task: params.task! }];
 				const children = items.map((item, i) => createUnstartedResult(item.agent, item.task, hasChain ? i + 1 : undefined, "pending"));
@@ -1302,8 +1637,8 @@ export default function (pi: ExtensionAPI) {
 				try {
 					const result = await run(signal, (partial) => {
 						partial.details?.results.forEach((child, i) => { children[i] = child; });
-						if (generation === sessionGeneration) tasksView.update(id, children);
-						onUpdate?.(partial);
+						if (generation === current.generation) tasksView.update(id, children);
+						if (binding === bindingVersion) onUpdate?.(partial);
 					});
 					result.details.results.forEach(refreshResume);
 					const unavailable = result.details.results.flatMap((r, i) => r.resumeUnavailable ? [`${i}: ${r.resumeUnavailable}`] : []);
@@ -1329,12 +1664,16 @@ export default function (pi: ExtensionAPI) {
 			};
 			jobs.set(id, job);
 			tasksView.update(id, job.details.results);
+			const publishJob = () => {
+				tasksView.update(id, job.details.results);
+				job.details.results.forEach((child, i) => childNotifications.observe(id, i, child));
+			};
 			job.completion = run(job.controller.signal, (partial) => {
-				if (!partial.details) return;
+				if (jobs.get(id) !== job || !partial.details) return;
 				if (mode === "chain") {
 					for (let i = 0; i < partial.details.results.length; i++) job.details.results[i] = partial.details.results[i];
 				} else job.details = partial.details;
-				if (jobs.get(id) === job) tasksView.update(id, job.details.results);
+				publishJob();
 			}).then((result) => {
 				job.details = result.details;
 				job.output = result.content.map((part) => part.type === "text" ? part.text : "").join("\n");
@@ -1344,10 +1683,13 @@ export default function (pi: ExtensionAPI) {
 				job.status = job.controller.signal.aborted ? "aborted" : "failed";
 				job.output = String(error);
 				job.details.isError = true;
+				let skipPending = job.status === "aborted";
 				for (const result of job.details.results) {
 					if (result.status === "pending" || result.status === "running") {
-						result.status = result.status === "pending" ? "skipped" : job.status;
+						result.status = result.status === "pending" && skipPending ? "skipped" : job.status;
 						result.errorMessage = job.output;
+						// Later chain steps were never attempted.
+						if (mode === "chain") skipPending = true;
 					}
 				}
 			}).finally(() => {
@@ -1355,20 +1697,12 @@ export default function (pi: ExtensionAPI) {
 				// Move to the end in completion order, not dispatch order.
 				jobs.delete(id);
 				jobs.set(id, job);
-				tasksView.update(id, job.details.results);
+				publishJob();
 				const evicted = retainFinished(id, job.details, job.output ?? "");
-				if (ctx.hasUI) {
-					notifications.push(`Subagent ${id}: ${job.status} — ${conclusion(job)}`);
-					if (evicted.length) notifications.push(`History limit: released results for ${evicted.join(", ")}.`);
-					if (!notificationTimer) notificationTimer = setTimeout(() => {
-						notificationTimer = undefined;
-						pi.sendMessage({
-							customType: "subagent-completion",
-							content: notifications.splice(0).join("\n"),
-							display: true,
-						}, { triggerTurn: true, deliverAs: "followUp" });
-					}, 100);
+				for (const { cleanupWarning } of job.details.results) {
+					if (cleanupWarning) enqueueNotification(`Subagent ${id}: ${cleanupWarning}`);
 				}
+				if (evicted.length) enqueueNotification(`History limit: released results for ${evicted.join(", ")}.`);
 			});
 			return { content: [{ type: "text", text: `Background subagent job: ${id}` }], details: makeDetails(mode)([]) };
 		},

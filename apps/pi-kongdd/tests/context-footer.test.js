@@ -137,6 +137,16 @@ test("shows only the latest cache hit rate and total cost before context", (t) =
   assert.equal(lines[1], "CH50.0% $0.015 10k/200k model • thinking off");
 });
 
+test("adds worker costs separately without changing cache hit or master cost", () => {
+  const state = setup();
+  state.ctx.sessionManager.getEntries = () => [
+    message(100, 20, 100, 0, 0.015),
+    { type: "custom", customType: "subagent-cost", data: 0.01 },
+    { type: "custom", customType: "subagent-cost", data: 0.032 },
+  ];
+  assert.match(state.create().render(120)[1], /^CH50\.0% \$0\.015 \(\+\$0\.042\) /);
+});
+
 test("distinguishes zero cache hits from missing usage", () => {
   const state = setup();
   const component = state.create();

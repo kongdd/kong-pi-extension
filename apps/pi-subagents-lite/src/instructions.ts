@@ -3,7 +3,7 @@ import { join } from "node:path";
 
 export const instructionType = "pi-lite-user-instruction";
 const file = (dir: string) => join(dir, "instructions.json");
-type Send = (text: string) => Promise<boolean>;
+type Send = (text: string) => Promise<boolean> | void;
 export const inboxes = new WeakMap<object, Send>();
 
 // Publish atomically: the worker reads one consistent batch per turn, without polling.

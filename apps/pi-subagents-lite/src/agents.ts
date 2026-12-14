@@ -6,6 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { modelConfigPath, readRoleModels, roleOverride, type RoleModels } from "./model-config.ts";
 
 export type AgentScope = "user" | "project" | "both";
 
@@ -14,7 +15,7 @@ export interface AgentConfig {
 	description: string;
 	tools?: string[] | null; // undefined: inherit; []: disable; null: invalid configuration
 	model?: string;
-	maxTurns: number;
+	maxTurns?: number;
 	systemPrompt: string;
 	source: "builtin" | "user" | "project";
 	filePath: string;
@@ -95,7 +96,7 @@ function loadAgentsFromDir(dir: string, source: AgentConfig["source"]): AgentCon
 			name: frontmatter.name,
 			description: frontmatter.description,
 			tools: parseToolList(frontmatter.tools),
-			maxTurns: frontmatter.maxTurns === undefined ? 24 : typeof frontmatter.maxTurns === "number" ? frontmatter.maxTurns : NaN,
+			maxTurns: frontmatter.maxTurns === undefined ? undefined : typeof frontmatter.maxTurns === "number" ? frontmatter.maxTurns : NaN,
 			model: typeof frontmatter.model === "string" ? frontmatter.model : undefined,
 			systemPrompt: body,
 			source,
@@ -126,7 +127,24 @@ function findNearestProjectAgentsDir(cwd: string): string | null {
 	}
 }
 
-export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryResult {
+function loadRoleModels(cwd?: string): RoleModels {
+	try {
+		return readRoleModels(modelConfigPath(cwd));
+	} catch {
+		// Invalid configuration leaves agent models unchanged.
+		return {};
+	}
+}
+
+export function modelReference(model: { provider: string; id: string }): string {
+	return `${model.provider}/${model.id}`;
+}
+
+export function resolveAgentModel(agent: AgentConfig, inherited?: string): string | undefined {
+	return agent.model ?? inherited;
+}
+
+export function discoverAgents(cwd: string, scope: AgentScope, models = { ...loadRoleModels(), ...loadRoleModels(cwd) }): AgentDiscoveryResult {
 	const userDir = path.join(getAgentDir(), "agents");
 	const projectAgentsDir = findNearestProjectAgentsDir(cwd);
 
@@ -139,18 +157,9 @@ export function discoverAgents(cwd: string, scope: AgentScope): AgentDiscoveryRe
 
 	for (const agent of [...builtinAgents, ...userAgents, ...projectAgents]) agentMap.set(agent.name, agent);
 
-	try {
-		const config = JSON.parse(fs.readFileSync(path.join(getAgentDir(), "subagents.json"), "utf-8"));
-		const models = config?.models;
-		if (models && typeof models === "object" && !Array.isArray(models)) {
-			for (const agent of agentMap.values()) {
-				if (Object.hasOwn(models, agent.name) && typeof models[agent.name] === "string" && models[agent.name].trim()) {
-					agent.model = models[agent.name];
-				}
-			}
-		}
-	} catch {
-		// Missing or invalid configuration leaves agent models unchanged.
+	for (const agent of agentMap.values()) {
+		const model = roleOverride(models, agent.name);
+		if (typeof model === "string" && model.trim()) agent.model = model;
 	}
 
 	return { agents: Array.from(agentMap.values()), projectAgentsDir };

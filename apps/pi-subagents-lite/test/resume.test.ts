@@ -10,6 +10,7 @@ test("turn limits replace the worker once, preserving tool results and queued in
   const env = { dir: process.env.PI_CODING_AGENT_DIR, offline: process.env.PI_OFFLINE, argv: process.argv[1] };
   const requests: any[][] = [];
   const release = Promise.withResolvers<void>();
+  let shutdown: (() => Promise<void>) | undefined;
   const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
     const { messages } = await req.json() as any;
     requests.push(messages);
@@ -33,7 +34,13 @@ test("turn limits replace the worker once, preserving tool results and queued in
     let tasks: Function;
     const notices: string[] = [];
     const command = (args: string) => tasks(args, { ui: { notify(text: string) { notices.push(text); } } });
-    register({ registerTool(t: any) { tools[t.name] = t; }, on(n: string, f: Function) { events[n] = f; }, registerCommand(name: string, c: any) { if (name === "tasks") tasks = c.handler; }, sendMessage() {} } as any);
+    register({
+      registerTool(t: any) { tools[t.name] = t; },
+      on(n: string, f: Function) { events[n] = f; },
+      registerCommand(name: string, c: any) { if (name === "tasks") tasks = c.handler; },
+      sendMessage() {},
+    } as any);
+    shutdown = () => events.session_shutdown({});
     const run = (params: object) => tools.subagent.execute("dispatch", params, undefined, undefined, { cwd: root, hasUI: true });
     const first = await run({ agent: "limited", task: "Collect evidence" });
     expect(first.details.results[0].status).toBe("completed");
@@ -64,7 +71,7 @@ test("turn limits replace the worker once, preserving tool results and queued in
     expect((await run({ resume: child.resumeId, task: "cleared" })).details.isError).toBe(true);
     writeFileSync(path.join(root, "agents", "bad.md"), "---\nname: bad\ndescription: bad\nmaxTurns: 0\n---\n");
     expect((await run({ agent: "bad", task: "test" })).content[0].text).toContain("Invalid maxTurns");
-    writeFileSync(path.join(root, "agents", "guided.md"), "---\nname: guided\ndescription: fixture\nmaxTurns: 2\nmodel: fixture/mock\n---\n");
+    writeFileSync(path.join(root, "agents", "guided.md"), "---\nname: guided\ndescription: fixture\nmodel: fixture/mock\n---\n");
     const guided = await run({ background: true, tasks: [
       { agent: "guided", task: "wait for correction A" }, { agent: "limited", task: "wait for correction B" },
     ] });
@@ -99,11 +106,12 @@ test("turn limits replace the worker once, preserving tool results and queued in
     expect(notices.at(-1)).toContain("Turns: 2 | Tokens: input");
     await command(`${a} Do not restart.`);
     expect(notices.at(-1)).toContain("nothing queued");
-    await events.session_shutdown({});
+    await shutdown();
     expect((await run({ resume, task: "stale" })).details.isError).toBe(true);
   } finally {
     release.resolve();
     server.stop(true);
+    await shutdown?.();
     process.argv[1] = env.argv;
     for (const [key, value] of [["PI_CODING_AGENT_DIR", env.dir], ["PI_OFFLINE", env.offline]] as const) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;

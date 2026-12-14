@@ -58,3 +58,15 @@
 
 - **扩展**：在 `extensions/` 下新增 `.ts` 文件，默认导出 `(pi: ExtensionAPI) => void`，重启 pi 即生效。
 - **技能**：在 `skills/<name>/` 下新建 `SKILL.md`，首段 YAML 包含 `name` 与 `description`；`description` 越具体，自动触发越精准。
+
+## 4 全仓测试
+
+从仓库根目录执行。各包在包内安装测试依赖，不使用全局 Pi：
+
+```sh
+(cd apps/pi-review && bun install --frozen-lockfile --ignore-scripts)
+(cd apps/pi-subagents-lite && bun install --frozen-lockfile --ignore-scripts)
+(cd apps/pi-kongdd && npm install --include=peer --ignore-scripts)
+(cd extensions/auto-model && bun install --ignore-scripts)
+bun test
+```

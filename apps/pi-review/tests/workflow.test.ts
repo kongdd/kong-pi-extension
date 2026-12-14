@@ -62,13 +62,13 @@ describe("review workflow", () => {
     });
     expect(outcome.status).toBe("limit");
     expect(outcome.fixes).toBe(3);
-    expect(agents).toEqual(["reviewer", "implement", "reviewer", "implement", "reviewer", "implement", "reviewer"]);
+    expect(agents).toEqual(["reviewer", "worker", "reviewer", "worker", "reviewer", "worker", "reviewer"]);
   });
 
   test("passes after a fix and sends findings to the implementer", async () => {
     let reviews = 0;
     const outcome = await runWorkflow("review changes", async (agent, task) => {
-      if (agent === "implement") {
+      if (agent === "worker") {
         expect(task).toContain("broken case");
         return result("fixed", agent);
       }
@@ -100,7 +100,7 @@ describe("review workflow", () => {
       let snapshots = 0;
       let reviews = 0;
       const outcome = run("review", async (agent) => {
-        if (agent === "implement") return result("fixed", agent);
+        if (agent === "worker") return result("fixed", agent);
         if (++reviews === 1) return result("REVIEW_VERDICT: FIX");
         expect(snapshots).toBe(3);
         return result("REVIEW_VERDICT: PASS");
@@ -117,7 +117,7 @@ describe("review workflow", () => {
       let snapshots = 0;
       let fixes = 0;
       await expect(run("review", async (agent) => {
-        if (agent === "implement") fixes++;
+        if (agent === "worker") fixes++;
         return result("REVIEW_VERDICT: FIX");
       }, undefined, async () => ++snapshots < changeAt ? "before" : "after")).rejects.toThrow("Snapshot changed");
       expect(fixes).toBe(0);
@@ -137,7 +137,7 @@ describe("review workflow", () => {
       { ...good, details: { ...details, mode: "parallel" } },
       ...[undefined, [], [child, child], [null]].map(results => ({ ...good, details: { ...details, results } })),
       ...[
-        { agent: "implement" }, { status: "failed" }, { status: "aborted" }, { status: "running" },
+        { agent: "worker" }, { status: "failed" }, { status: "aborted" }, { status: "running" },
         { exitCode: null }, { exitCode: 1 }, { stopReason: "error" }, { stopReason: "aborted" },
         { stopReason: "length" }, { terminationSignal: "SIGTERM" },
       ].map(fields => ({ ...good, details: { ...details, results: [{ ...child, ...fields }] } })),

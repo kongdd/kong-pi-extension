@@ -124,7 +124,8 @@ export default function (pi: ExtensionAPI) {
             return fingerprint;
           } : async () => repositorySnapshot(cwd);
           const result = await runWorkflow(request ? reviewTask : task, async (agent, instructions) => {
-            const { result, isError } = await ctx.executeTool("subagent", { agent, task: instructions, cwd, agentScope: "user" }, { signal });
+            // The workflow needs the review text itself; never accept the subagent background default.
+            const { result, isError } = await ctx.executeTool("subagent", { agent, task: instructions, cwd, agentScope: "user", background: false }, { signal });
             return { ...result, isError };
           }, signal, snapshot, !commit, request ? () => {
               reviewedSnapshot = stageFix(reviewedSnapshot!);

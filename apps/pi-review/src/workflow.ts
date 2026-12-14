@@ -8,7 +8,7 @@ export type SubagentResult = {
   };
 };
 
-type Call = (agent: "reviewer" | "implement", task: string) => Promise<SubagentResult>;
+type Call = (agent: "reviewer" | "worker", task: string) => Promise<SubagentResult>;
 
 function verdict(text: string): "PASS" | "FIX" | undefined {
   const lines = text.replace(/(?:\r?\n)+$/, "").split(/\r?\n/);
@@ -17,7 +17,7 @@ function verdict(text: string): "PASS" | "FIX" | undefined {
   return match?.[1] as "PASS" | "FIX" | undefined;
 }
 
-function output(result: SubagentResult, agent: "reviewer" | "implement"): string {
+function output(result: SubagentResult, agent: "reviewer" | "worker"): string {
   const details = result?.details;
   const child = details?.results?.[0];
   if ((result?.isError !== undefined && result.isError !== false) ||
@@ -70,7 +70,7 @@ export async function runWorkflow(task: string, call: Call, signal?: AbortSignal
       if (await snapshot() !== before) throw new Error("Snapshot changed before fix.");
       guard();
       fixes++;
-      output(await call("implement", `${rules}\nFix only the actionable review findings for this task: ${task}\n\nReview:\n${review}`), "implement");
+      output(await call("worker", `${rules}\nFix only the actionable review findings for this task: ${task}\n\nReview:\n${review}`), "worker");
       guard();
       before = stageFix?.() ?? await snapshot();
     }

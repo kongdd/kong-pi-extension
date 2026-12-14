@@ -94,16 +94,33 @@ test("ignores inherited Git environment and disables hooks and signing", () => r
   expect(git("show", "-s", "--format=%an")).toBe("Test");
 }));
 
-test("rejects operations in progress both before snapshot and commit", () => {
-  for (const name of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG"]) repository((cwd, git) => {
-    const snapshot = snapshotCommit(cwd, ["file"]);
+test("rejects operations in progress both before snapshot and commit", () => repository((cwd, git) => {
+  const snapshot = snapshotCommit(cwd, ["file"]);
+  for (const name of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply", "sequencer", "BISECT_LOG"]) {
     const marker = join(cwd, ".git", name);
     writeFileSync(marker, "in progress");
-    expect(() => snapshotCommit(cwd, ["file"])).toThrow();
-    expect(() => commitSnapshot(snapshot, "message")).toThrow();
-    expect(git("rev-parse", "HEAD")).toBe(snapshot.head);
-  });
-});
+    try {
+      expect(() => snapshotCommit(cwd, ["file"])).toThrow("Repository operation in progress");
+      expect(() => commitSnapshot(snapshot, "message")).toThrow("Repository operation in progress");
+      expect(git("rev-parse", "HEAD")).toBe(snapshot.head);
+    } finally { rmSync(marker); }
+  }
+}));
+
+test("rejects operations in a linked worktree with a multiline Git directory", () => repository((cwd, git) => {
+  const main = join(cwd, "main\nrepo");
+  const linked = join(cwd, "linked");
+  git("clone", "-q", "--bare", ".", main);
+  git("--git-dir", main, "worktree", "add", "-qb", "linked", linked);
+  const linkedGit = (...args: string[]) => git("-C", linked, ...args);
+  writeFileSync(join(linked, "file"), "staged");
+  linkedGit("add", "file");
+  const snapshot = snapshotCommit(linked, ["file"]);
+  writeFileSync(linkedGit("rev-parse", "--git-path", "MERGE_HEAD"), snapshot.head + "\n");
+  expect(() => snapshotCommit(linked, ["file"])).toThrow("Repository operation in progress");
+  expect(() => commitSnapshot(snapshot, "message")).toThrow("Repository operation in progress");
+  expect(linkedGit("rev-parse", "HEAD")).toBe(snapshot.head);
+}));
 
 test("rejects blank messages and non-branch HEAD", () => repository((cwd, git) => {
   const snapshot = snapshotCommit(cwd, ["file"]);

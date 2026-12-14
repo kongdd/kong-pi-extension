@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
-import { writeFileSync, truncateSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, truncateSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 const task = process.argv.at(-1).replace(/^Task: /, "");
 if (task.startsWith("TREE ") || task.startsWith("TREE-CLOSED ")) {
@@ -14,6 +15,18 @@ if (task.startsWith("CHECKPOINT ")) {
   const file = process.argv[process.argv.indexOf("--session") + 1];
   writeFileSync(file, "");
   truncateSync(file, Number(task.split(" ")[1]) * 1024 * 1024);
+}
+if (task.startsWith("GATE ")) {
+  const gate = task.slice(5);
+  writeFileSync(`${gate}.pid`, String(process.pid), { flag: "wx" });
+  while (!existsSync(gate)) await new Promise((resolve) => setTimeout(resolve, 10));
+  const transcript = process.argv[process.argv.indexOf("--session") + 1];
+  const inbox = join(dirname(transcript), "instructions.json");
+  if (existsSync(inbox)) {
+    const count = JSON.parse(readFileSync(inbox, "utf8")).length;
+    console.log(JSON.stringify({ type: "message_end", message: { role: "custom", customType: "pi-lite-user-instruction", details: { count } } }));
+  }
+  writeFileSync(transcript, task);
 }
 if (task === "EMPTY") process.exit(0);
 if (task === "STDERR") process.stderr.write("界".repeat(100000));

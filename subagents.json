@@ -1,8 +1,7 @@
 {
   "models": {
-    "implement": "openai-codex/gpt-6.2-sol",
-    "orchestrator": "openai-codex/gpt-6.2-sol",
-    "reviewer": "openai-codex/gpt-6.2-sol",
-    "scout": "openai-codex/gpt-6.2-sol"
+    "worker": "openai-codex/gpt-6.2-sol",
+    "reviewer": "openai-codex/gpt-6.3-astra",
+    "scout": "openai-codex/gpt-6.1-terra"
   }
 }

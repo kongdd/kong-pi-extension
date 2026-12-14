@@ -1,5 +1,5 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import { existsSync, mkdtempSync, mkdirSync, promises, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 const root = mkdtempSync(path.join(tmpdir(), "pi-subagents-test-"));
 const originalDir = process.env.PI_CODING_AGENT_DIR;
 const originalArgv = process.argv[1];
+let originalTerminal: string | undefined;
 process.env.PI_CODING_AGENT_DIR = root;
 process.argv[1] = path.join(import.meta.dir, "fake-pi.js");
 mkdirSync(path.join(root, "agents"));
@@ -39,11 +40,15 @@ const fullStatus = async (params: object) => {
 };
 
 beforeAll(async () => {
+  originalTerminal = process.env.HC_TERMINAL_ID;
+  delete process.env.HC_TERMINAL_ID;
   const { default: extension } = await import("../src/extension.ts");
   extension(pi as any);
 });
 
-afterAll(() => {
+afterAll(async () => {
+  await handlers.session_shutdown?.({});
+  if (originalTerminal !== undefined) process.env.HC_TERMINAL_ID = originalTerminal;
   process.argv[1] = originalArgv;
   if (originalDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
   else process.env.PI_CODING_AGENT_DIR = originalDir;
@@ -56,7 +61,7 @@ test("tasks command tracks foreground and background children", async () => {
     await tasksCommand.handler("", { ui: { notify(value: string) { text = value; } } });
     return text;
   };
-  const foreground = tool.execute("fg", { agent: "one", task: "WAIT foreground" }, undefined, undefined, ctx);
+  const foreground = tool.execute("fg", { agent: "one", task: "WAIT foreground", background: false }, undefined, undefined, { ...ctx, mode: "tui" });
   await tool.execute("bg", { agent: "one", task: "WAIT background", background: true }, undefined, undefined, ctx);
   await new Promise((resolve) => setTimeout(resolve, 80));
   const running = await show();
@@ -78,6 +83,8 @@ test("built-in, user and project discovery respect precedence and scope", async 
   const projectFile = path.join(projectDir, "scout.md");
   try {
     const find = (scope: "user" | "both" | "project") => discoverAgents(project, scope).agents.find((a) => a.name === "scout");
+    const builtins = discoverAgents(project, "user").agents.filter((a) => a.source === "builtin");
+    expect(builtins.map((a) => a.name).sort()).toEqual(["reviewer", "scout", "worker"]);
     expect(find("user")?.source).toBe("builtin");
     expect(find("user")?.model).toBeUndefined();
     expect(find("project")).toBeUndefined();
@@ -133,9 +140,12 @@ test("central models override chosen agents and fall back safely", async () => {
     const cwd = path.join(root, "models-project");
     const find = (scope: "user" | "both" | "project") => discoverAgents(cwd, scope).agents.find((a) => a.name === "configured");
     expect(find("user")?.model).toBe("front/model");
-    writeFileSync(config, JSON.stringify({ models: { configured: "central/model", scout: "central/scout" } }));
+    writeFileSync(config, JSON.stringify({ models: { configured: "central/model", worker: "central/worker" } }));
     for (const scope of ["user", "both", "project"] as const) expect(find(scope)?.model).toBe("central/model");
-    expect(discoverAgents(cwd, "user").agents.find((a) => a.name === "scout")?.model).toBe("central/scout");
+    expect(discoverAgents(cwd, "user").agents.find((a) => a.name === "worker")?.model).toBe("central/worker");
+    const worker = await tool.execute("worker-model", { agent: "worker", task: "ARGV" }, undefined, undefined, ctx);
+    const argv: string[] = JSON.parse(worker.content[0].text);
+    expect(argv[argv.indexOf("--model") + 1]).toBe("central/worker");
     const result = await tool.execute("model", { agent: "configured", task: "hello" }, undefined, undefined, ctx);
     expect(result.details.results[0].model).toBe("central/model");
     writeFileSync(config, "invalid json");
@@ -154,11 +164,16 @@ test("npm package includes built-in definitions", () => {
   const packed = JSON.parse(output);
   const entry = Array.isArray(packed) ? packed[0] : packed["pi-subagents-lite"];
   const files = entry.files.map((file: { path: string }) => file.path);
-  for (const name of ["scout", "implement", "orchestrator", "reviewer"]) expect(files).toContain(`agents/${name}.md`);
+  expect(files.filter((file: string) => file.startsWith("agents/")).sort()).toEqual([
+    "agents/reviewer.md",
+    "agents/scout.md",
+    "agents/worker.md",
+  ]);
 });
 
 test("description and execution use the same discovered agents", async () => {
   expect(tool.description).toContain("one: first agent");
+  expect(tool.description).toContain("worker:");
   writeFileSync(path.join(root, "agents", "two.md"), "---\nname: two\ndescription: second agent\n---\nPrompt\n");
   handlers.session_start({}, ctx);
   expect(tool.description).toContain("two: second agent");
@@ -250,11 +265,6 @@ test("background jobs report progress, results, cancellation and session cleanup
   expect(initial.mode).toBe("parallel");
   expect(initial.results).toHaveLength(1);
   expect((await wait(emptyChain)).status).toBe("completed");
-  const queued = await start({ tasks: Array.from({ length: 5 }, (_, i) => ({ agent: "one", task: `WAIT ${i}` })) });
-  await new Promise((resolve) => setTimeout(resolve, 80));
-  expect((await query({ id: queued })).results.filter((r: any) => r.status === "pending")).toHaveLength(1);
-  await query({ id: queued, cancel: true });
-  expect((await wait(queued)).results.map((r: any) => r.status)).toEqual(["aborted", "aborted", "aborted", "aborted", "skipped"]);
   const canceled = await start({ agent: "one", task: "WAIT cancel" });
   await query({ id: canceled, cancel: true });
   expect((await wait(canceled)).status).toBe("aborted");
@@ -265,12 +275,14 @@ test("background jobs report progress, results, cancellation and session cleanup
 
 test("completion notifies the interactive agent but not after shutdown", async () => {
   notifications.length = 0;
-  const interactive = { ...ctx, hasUI: true };
-  const started = await tool.execute("notify", { agent: "one", task: "hello", background: true }, undefined, undefined, interactive);
+  const interactive = { ...ctx, mode: "tui" };
+  const started = await tool.execute("notify", { agent: "one", task: "WAIT hello" }, undefined, undefined, interactive);
+  expect(started.content[0].text).toStartWith("Background subagent job: ");
+  expect(notifications).toHaveLength(0);
   const id = started.content[0].text.split(": ")[1];
   for (let i = 0; i < 100 && notifications.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
   expect(notifications).toHaveLength(1);
-  expect(notifications[0].message.content).toContain(id);
+  expect(notifications[0].message.content).toBe(`Subagent ${id} task 1 (one): completed — WAIT hello`);
   expect(notifications[0].options).toEqual({ triggerTurn: true, deliverAs: "followUp" });
   await tool.execute("shutdown", { agent: "one", task: "WAIT shutdown", background: true }, undefined, undefined, interactive);
   await handlers.session_shutdown({});
@@ -283,16 +295,70 @@ test("completion notifies the interactive agent but not after shutdown", async (
   await handlers.session_shutdown({});
 });
 
-test("parallel notification summarizes the entire job", async () => {
+for (const mode of ["single", "chain"] as const) test(`background ${mode} reports ENOSPC once`, async () => {
   notifications.length = 0;
-  const result = await tool.execute("parallel-notify", { tasks: [
-    { agent: "one", task: "first" }, { agent: "one", task: "last" },
-  ], background: true }, undefined, undefined, ctx);
+  const error = Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+  const mkdtemp = spyOn(promises, "mkdtemp").mockRejectedValueOnce(error);
+  const task = { agent: "one", task: "hello" };
+  const params = mode === "chain" ? { chain: [task, { ...task, task: "not started" }] } : task;
+  try {
+    const started = await tool.execute("startup-failure", params, undefined, undefined, { ...ctx, mode: "rpc" });
+    const id = started.content[0].text.split(": ")[1];
+    for (let i = 0; i < 50 && !notifications.length; i++) await Bun.sleep(20);
+    const status = await fullStatus({ id });
+    expect(status.status).toBe("failed");
+    expect(status.results.map((result: any) => result.status)).toEqual(mode === "chain" ? ["failed", "skipped"] : ["failed"]);
+    await Bun.sleep(120);
+    expect(notifications.map(({ message }) => message.content)).toEqual([`Subagent ${id} task 1 (one): failed — ${error}`]);
+  } finally {
+    mkdtemp.mockRestore();
+    await handlers.session_shutdown({});
+  }
+});
+
+for (const mode of ["tasks", "chain"] as const) test(`${mode} notifies for the fast child while the slow child is still running`, async () => {
+  notifications.length = 0;
+  const gate = path.join(root, `notify-${mode}`);
+  const fastIndex = mode === "tasks" ? 1 : 0;
+  const slowIndex = 1 - fastIndex;
+  const assistant = (content: object[]) => ({ role: "assistant", content, stopReason: "end",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } } });
+  const transcript = [
+    assistant([{ type: "text", text: "private narration" },
+      { type: "toolCall", name: "private tool", arguments: { command: "private command" } }]),
+    { role: "toolResult", content: [{ type: "text", text: "private output" }] },
+    assistant([{ type: "thinking", thinking: "private thinking" }, { type: "text", text: "fast answer" }]),
+  ].map((message) => JSON.stringify({ type: "message_end", message })).join("\n");
+  const fast = { agent: "one", task: `RAW ${transcript}\n` };
+  const slow = { agent: "one", task: `GATE ${gate}` };
+  const result = await tool.execute("child-notify", { [mode]: fastIndex ? [slow, fast] : [fast, slow] },
+    undefined, undefined, { ...ctx, mode: "rpc" });
   const id = result.content[0].text.split(": ")[1];
-  for (let i = 0; i < 100 && notifications.length === 0; i++) await new Promise((resolve) => setTimeout(resolve, 20));
-  expect(notifications[0].message.content).toContain(`${id}: completed — 2/2 completed`);
-  expect(notifications[0].message.content).not.toContain("last");
-  await handlers.session_shutdown({});
+  const lines = () => notifications.flatMap(({ message }) => message.content.split("\n"));
+  const status = async (params = {}) => (await statusTool.execute("status", { id, ...params })).details;
+  const wait = async (ready: () => boolean) => {
+    for (let i = 0; i < 150; i++) {
+      if (ready()) return;
+      await Bun.sleep(20);
+    }
+    throw new Error(`Timed out waiting for ${mode} notifications`);
+  };
+  try {
+    const fastLine = `Subagent ${id} task ${fastIndex + 1} (one): completed — fast answer`;
+    await wait(() => lines().length > 0 && existsSync(`${gate}.pid`));
+    expect(lines()).toEqual([fastLine]);
+    expect(await status()).toMatchObject({ status: "running" });
+    expect(await status({ taskIndex: fastIndex })).toMatchObject({ status: "completed", conclusion: "fast answer" });
+    expect(await status({ taskIndex: slowIndex })).toMatchObject({ status: "running" });
+    writeFileSync(gate, "");
+    await wait(() => lines().length >= 2);
+    expect(await status()).toMatchObject({ status: "completed" });
+    await status({ clear: true });
+    await Bun.sleep(120);
+    expect(lines()).toEqual([fastLine, `Subagent ${id} task ${slowIndex + 1} (one): completed — ${slow.task}`]);
+  } finally {
+    await handlers.session_shutdown({});
+  }
 });
 
 test("invalid foreground parameters return errors", async () => {
@@ -322,42 +388,61 @@ test("nearby completions share a notification and include failure reasons", asyn
   await handlers.session_shutdown({});
 });
 
+test("a single parallel batch cannot exceed 16 workers", async () => {
+  const tasks = Array.from({ length: 17 }, () => ({ agent: "one", task: "hello" }));
+  const result = await tool.execute("oversized", { tasks }, undefined, undefined, ctx);
+  expect(result.content[0].text).toContain("Max is 16");
+});
+
 test("concurrency is shared across jobs and waiting cancellation does not consume a slot", async () => {
-  let running = 0;
-  let ready!: () => void;
-  const started = new Promise<void>((resolve) => { ready = resolve; });
-  const foreground = tool.execute("limit", {
-    tasks: Array.from({ length: 4 }, (_, i) => ({ agent: "one", task: `WAIT limit ${i}` }))
-  }, undefined, (update: any) => {
-    running = update.details.results.filter((result: any) => result.status === "running").length;
-    if (running === 4) ready();
-  }, ctx);
-  await started;
-
-  const background = await tool.execute("queued", { agent: "one", task: "WAIT queued", background: true }, undefined, undefined, ctx);
-  const id = background.content[0].text.split(": ")[1];
-  expect((await fullStatus({ id })).results[0].status).toBe("pending");
-  expect((await statusTool.execute("status", { id })).details.conclusion).toBe("Queued");
-  await statusTool.execute("status", { id, cancel: true });
-  let canceled: any;
-  for (let i = 0; i < 50; i++) {
-    canceled = await statusTool.execute("status", { id });
-    if (canceled.details.status !== "running") break;
-    await new Promise((resolve) => setTimeout(resolve, 2));
-  }
-  expect(canceled.details.status).toBe("aborted");
-  expect(running).toBe(4);
-
+  const gates = Array.from({ length: 16 }, (_, i) => path.join(root, `limit-${i}`));
+  const started = Promise.withResolvers<void>();
   const controller = new AbortController();
-  let waitingStarted = false;
-  const waiting = tool.execute("waiting", { agent: "one", task: "WAIT canceled" }, controller.signal, () => { waitingStarted = true; }, ctx);
-  controller.abort();
-  expect((await waiting).details.results[0].status).toBe("skipped");
-  expect(waitingStarted).toBe(false);
-  expect((await foreground).details.isError).toBe(false);
-  const after = await tool.execute("after", { agent: "one", task: "after" }, undefined, undefined, ctx);
-  expect(after.details.isError).toBe(false);
-  await handlers.session_shutdown({});
+  let running = 0;
+  const foreground = tool.execute("limit", {
+    tasks: gates.map((gate) => ({ agent: "one", task: `GATE ${gate}` }))
+  }, AbortSignal.any([controller.signal, AbortSignal.timeout(3000)]), (update: any) => {
+    running = update.details.results.filter((result: any) => result.status === "running").length;
+    if (running === 16) started.resolve();
+  }, ctx);
+  try {
+    await Promise.race([started.promise, foreground]);
+    expect(running).toBe(16);
+    const background = await tool.execute("queued", { agent: "one", task: "WAIT queued", background: true }, undefined, undefined, ctx);
+    const id = background.content[0].text.split(": ")[1];
+    expect((await fullStatus({ id })).results[0].status).toBe("pending");
+    expect((await statusTool.execute("status", { id })).details.conclusion).toBe("Queued");
+    await statusTool.execute("status", { id, cancel: true });
+    let canceled: any;
+    for (let i = 0; i < 50; i++) {
+      canceled = await statusTool.execute("status", { id });
+      if (canceled.details.status !== "running") break;
+      await Bun.sleep(2);
+    }
+    expect(canceled.details.status).toBe("aborted");
+    expect((await fullStatus({ id })).results[0].status).toBe("skipped");
+
+    const waitingController = new AbortController();
+    const waitingGates = gates.slice(0, 2).map((gate) => `${gate}-canceled`);
+    const waiting = tool.execute("waiting", {
+      tasks: waitingGates.map((gate) => ({ agent: "one", task: `GATE ${gate}` }))
+    }, waitingController.signal, (update: any) => {
+      expect(update.details.results.some((result: any) => result.status === "running")).toBe(false);
+    }, ctx);
+    waitingController.abort();
+    expect((await waiting).details.results.map((result: any) => result.status)).toEqual(["skipped", "skipped"]);
+    expect(running).toBe(16);
+
+    for (const gate of gates) writeFileSync(gate, "");
+    expect((await foreground).details.isError).toBe(false);
+    const after = await tool.execute("after", { agent: "one", task: "after" }, undefined, undefined, ctx);
+    expect(after.details.isError).toBe(false);
+    expect(waitingGates.some((gate) => existsSync(`${gate}.pid`))).toBe(false);
+  } finally {
+    controller.abort();
+    await foreground;
+    await handlers.session_shutdown({});
+  }
 });
 
 test("parallel worker exceptions cancel and drain other workers", async () => {
@@ -379,7 +464,7 @@ test("parallel worker exceptions cancel and drain other workers", async () => {
 
   await expect(dispatch).rejects.toThrow("update failed");
   expect(updates.some((statuses) => statuses.includes("aborted"))).toBe(true);
-  expect(updates.every((statuses) => statuses[4] === "pending")).toBe(true);
+  expect(updates.every((statuses) => !statuses.includes("completed"))).toBe(true);
   const count = updates.length;
   await new Promise((resolve) => setTimeout(resolve, 400));
   expect(updates).toHaveLength(count);
@@ -571,10 +656,21 @@ for (const background of [false, true]) test.skipIf(process.platform === "win32"
   }
 }, 10000);
 
-test("parallel and chain retain their behavior", async () => {
-  const parallel = await tool.execute("2", { tasks: [{ agent: "one", task: "a" }, { agent: "two", task: "b" }] }, undefined, undefined, ctx);
-  expect(parallel.details.results.map((r: any) => r.task)).toEqual(["a", "b"]);
-  expect(parallel.details.isError).toBe(false);
+test("parallel results stay in input order when children finish out of order", async () => {
+  const gate = path.join(root, "parallel-first");
+  const tasks = [{ agent: "one", task: `GATE ${gate}` }, { agent: "one", task: "b" }];
+  const result = await tool.execute("2", { tasks }, AbortSignal.timeout(3000), (update: any) => {
+    const [first, second] = update.details.results;
+    if (second.status === "completed" && !existsSync(gate)) {
+      expect(first.status).not.toBe("completed");
+      writeFileSync(gate, "");
+    }
+  }, ctx);
+  expect(result.details.results.map((r: any) => r.task)).toEqual(tasks.map((task) => task.task));
+  expect(result.details.isError).toBe(false);
+});
+
+test("chain retains its behavior", async () => {
   const chain = await tool.execute("3", { chain: [{ agent: "one", task: "first" }, { agent: "two", task: "next {previous}" }] }, undefined, undefined, ctx);
   expect(chain.content[0].text).toBe("next first");
   const dollars = "$& $$ $` $'";
