@@ -4,17 +4,21 @@ import { SelectList, SettingsList, truncateToWidth } from "@earendil-works/pi-tu
 
 export type Tier = { model: string; effort: ModelThinkingLevel };
 
-export type Config = { classifier: string; simple: Tier; complex: Tier };
+export const TIER_LABELS = { simple: "Easy", mid: "Mid", complex: "Hard" } as const;
+export type TierKey = keyof typeof TIER_LABELS;
+export type Config = Record<TierKey, Tier> & { classifier: string; disabledTier: TierKey | null };
 type Action = keyof Config | "activate" | "apiKey";
 
 export async function pickSetting(ctx: ExtensionContext, title: string, config: Config, focus: keyof Config) {
-  const { simple, complex, classifier } = config;
+  const { simple, mid, complex, classifier, disabledTier } = config;
   const options = new Map<string, Action>([
     [`Easy  ${simple.model} · ${simple.effort}`, "simple"],
+    [`Mid  ${mid.model} · ${mid.effort}`, "mid"],
     [`Hard  ${complex.model} · ${complex.effort}`, "complex"],
     [`Classifier  ${classifier}`, "classifier"],
   ]);
   if (ctx.mode === "tui") options.set(`Classifier API key  ${classifier.split("/")[0]}`, "apiKey");
+  options.set(`Disabled tier  ${disabledTier ? TIER_LABELS[disabledTier] : "None"}`, "disabledTier");
   if (ctx.model?.provider !== "jev" || ctx.model.id !== "auto-model") options.set("Activate jev/auto-model", "activate");
   if (ctx.mode !== "tui") {
     const choice = await ctx.ui.select(`${title} · Close to save`, [...options.keys()]);
@@ -37,6 +41,17 @@ export async function pickSetting(ctx: ExtensionContext, title: string, config: 
       handleInput: (data) => list.handleInput(data),
     };
   }, { blocked: { kind: "question", message: title } });
+}
+
+export async function pickDisabledTier(ctx: ExtensionContext) {
+  const options = new Map<string, TierKey | null>([
+    ["None (all enabled)", null],
+    ["Easy", "simple"],
+    ["Mid", "mid"],
+    ["Hard", "complex"],
+  ]);
+  const choice = await ctx.ui.select("Disable at most one tier", [...options.keys()]);
+  return choice === undefined ? undefined : options.get(choice);
 }
 
 export async function pickModel(

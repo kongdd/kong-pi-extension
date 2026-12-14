@@ -1,10 +1,15 @@
 {
-  "classifier": "openrouter/typesafe/jev-1.13",
+  "classifier": "openrouter/typesafe/jev-1.14",
   "simple": {
+    "model": "openai-codex/gpt-6-luna",
+    "effort": "high"
+  },
+  "mid": {
     "model": "openai-codex/gpt-6.2-sol",
     "effort": "high"
   },
   "complex": {
-    "model": "openai-codex/gpt-6.3-astra"
+    "model": "openai-codex/gpt-6.3-astra",
+    "effort": "high"
   }
 }
