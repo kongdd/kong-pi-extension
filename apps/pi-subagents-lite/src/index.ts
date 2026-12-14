@@ -668,7 +668,7 @@ const AgentScopeSchema = Type.Enum(["user", "project", "both"], {
 
 const SubagentParams = Type.Object({
 	resume: Type.Optional(Type.String({ description: "Continue a saved child with resumeId + task; same role and working directory." })),
-	background: Type.Optional(Type.Boolean({ description: "Defaults to true in TUI/RPC. Return a job ID immediately and notify the master as each child finishes. Set false to wait." })),
+	background: Type.Optional(Type.Boolean({ description: "Omit for normal dispatch (background in TUI/RPC). Set false only when the user explicitly requests synchronous execution." })),
 	agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
 	task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
 	tasks: Type.Optional(Type.Array(TaskItem, { description: "Array of {agent, task} for parallel execution" })),
@@ -1314,6 +1314,9 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			`Default agent scope is "user" (from ${path.join(getAgentDir(), "agents")}).`,
 			`To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),
+		promptGuidelines: [
+			"Dispatch subagents in the background unless the user explicitly requests synchronous execution. After dispatch, briefly acknowledge and end your turn. Do not poll or wait: each child notifies you automatically.",
+		],
 		parameters: SubagentParams,
 
 		async execute(_toolCallId, params, signal, onUpdate, ctx): Promise<AgentToolResult<SubagentDetails>> {
