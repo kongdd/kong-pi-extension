@@ -154,6 +154,9 @@ test("file-loaded Pi worker isolates prompts and survives reconnect, takeover, r
 
 			send(b.socket, { type: "task", id: "held", text: "hold this task" });
 			await until(() => requests[2]);
+			expect(requests[2]).toContain("RAW_TOOL_SECRET");
+			expect(requests[2]).toContain("Verified.");
+			expect(requests[2]).not.toContain("PRIVATE_HISTORY");
 			expect(input!("\x1b[97u")).toBeUndefined(); // A Kitty-encoded key is still manual input.
 			await get(b.frames, "takeover", "held");
 			expect(await get(b.frames, "result", "held")).toMatchObject({ status: "aborted" });
@@ -251,6 +254,36 @@ test("worker rechecks local ownership and pending work before native shutdown", 
 	});
 });
 
+test("a worker replays the last 16 receipts and rejects older requests without running them", async () => {
+	await withMaster(async ({ peers }) => {
+		const handlers = new Map<string, Function>();
+		let runs = 0;
+		register({
+			on(name: string, handler: Function) { handlers.set(name, handler); },
+			registerCommand() {},
+			sendMessage() { runs++; throw new Error("fixture"); },
+		} as unknown as ExtensionAPI);
+		handlers.get("session_start")!({}, {
+			mode: "tui", ui: { onTerminalInput() {} }, isIdle: () => true,
+			hasPendingMessages: () => false, getContextUsage: () => undefined,
+		});
+		try {
+			const { socket, frames } = await until(() => peers[0]?.frames[0] && peers[0]);
+			const request = (id: number) => send(socket, { type: "task", id: String(id), text: "run" });
+			for (let id = 1; id <= 17; id++) request(id);
+			await get(frames, "result", "17");
+			frames.length = 0;
+			request(2);
+			request(1);
+			await get(frames, "result", "2");
+			expect(await get(frames, "rejected", "1")).toHaveProperty("text", "Task receipt expired.");
+			expect(runs).toBe(17);
+		} finally {
+			await handlers.get("session_shutdown")!({ reason: "quit" });
+		}
+	});
+});
+
 test("frames are bounded and UTF-8 safe; failed or cancelled tasks get one final receipt", async () => {
 	await withMaster(async ({ peers }) => {
 		const handlers = new Map<string, Function>();
@@ -281,7 +314,7 @@ test("frames are bounded and UTF-8 safe; failed or cancelled tasks get one final
 				event("context", { messages: [custom] });
 				if (message.content === "wait") return;
 				percent = 42.6;
-				event("turn_end", { message: { stopReason: "stop", content: [{ type: "thinking", thinking: "PRIVATE_THOUGHT" },
+				event("turn_end", { message: { role: "assistant", stopReason: "stop", content: [{ type: "thinking", thinking: "PRIVATE_THOUGHT" },
 					{ type: "text", text: final }, { type: "toolCall", arguments: { secret: "RAW_TOOL" } }] } });
 				percent = 108.1;
 				idle = true;

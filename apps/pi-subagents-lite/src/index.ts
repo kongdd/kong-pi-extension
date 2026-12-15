@@ -1,7 +1,7 @@
 /**
  * Subagent Tool - Delegate tasks to specialized agents
  *
- * Spawns a separate `pi` process for each subagent invocation,
+ * Spawns a separate `pi` process for each new subagent,
  * giving it an isolated context window.
  *
  * Supports three modes:
@@ -30,6 +30,7 @@ import {
 	getAgentDir,
 	getMarkdownTheme,
 	type JsonAgentSessionEvent,
+	type ToolDefinition,
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
@@ -183,7 +184,6 @@ interface SingleResult {
 	contextPercent?: number;
 	action?: string;
 	summary?: string;
-	cleanupWarning?: string;
 }
 
 interface SubagentDetails {
@@ -287,6 +287,7 @@ type Checkpoint = { bytes: Buffer; agent: AgentConfig; cwd: string; model?: stri
 
 interface DispatchDefaults {
 	previous?: Checkpoint;
+	worker?: NativeWorker;
 	save: (checkpoint: Checkpoint) => string | undefined;
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
@@ -667,7 +668,7 @@ const AgentScopeSchema = Type.Enum(["user", "project", "both"], {
 });
 
 const SubagentParams = Type.Object({
-	resume: Type.Optional(Type.String({ description: "Continue a saved child with resumeId + task; same role and working directory." })),
+	resume: Type.Optional(Type.String({ description: "Continue a live Herdr worker or saved JSON child with resumeId + task; same role and working directory." })),
 	background: Type.Optional(Type.Boolean({ description: "Omit for normal dispatch (background in TUI/RPC). Set false only when the user explicitly requests synchronous execution." })),
 	agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
 	task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
@@ -687,9 +688,87 @@ type NativeDispatch = {
 	replyTimeoutMs?: number;
 };
 
+type NativeWorker = Omit<Checkpoint, "bytes"> & {
+	id: string;
+	parent: string;
+	terminal: string;
+	connected: boolean;
+	manual: boolean;
+	handle?: (event: WorkerEvent) => void;
+	send: Awaited<ReturnType<typeof createBridge>>["send"];
+	close: (exited?: boolean) => Promise<void>;
+};
+
+// A terminal owns the connection; a dispatch borrows it for one task.
+function nativeSessions(forget: (terminal: string) => void, warn: (message: string) => void) {
+	const workers = new Map<string, NativeWorker>();
+	let sequence = 0;
+	async function launch(native: NativeDispatch, parent: string, agent: AgentConfig, cwd: string,
+		defaults: DispatchDefaults, signal?: AbortSignal) {
+		const model = agent.model ?? defaults.model;
+		const thinkingLevel = agent.model ? undefined : defaults.thinkingLevel;
+		const id = randomUUID();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		let closing: Promise<void> | undefined;
+		const bridge = await native.createBridge((event) => {
+			if (closing) return;
+			if (event.type === "disconnected") {
+				worker.connected = false;
+				timer = setTimeout(() => void worker.close(), native.replyTimeoutMs ?? 5000);
+			} else if (event.type === "reconnected") {
+				clearTimeout(timer);
+				worker.connected = true;
+			} else if (event.type === "takeover") worker.manual = true;
+			else if (event.type === "release" && event.id === worker.terminal) worker.manual = false;
+			if (event.type === "exiting" && event.id === worker.terminal) void worker.close(true);
+			worker.handle?.(event);
+		});
+		const worker: NativeWorker = {
+			id, parent, agent, cwd, model, thinkingLevel, terminal: "", connected: true, manual: false,
+			send: bridge.send,
+			close(exited = false) {
+				return closing ??= (async () => {
+					clearTimeout(timer);
+					worker.connected = false;
+					if (worker.terminal) forget(worker.terminal);
+					// Only a quit receipt permits reclaiming a verified, finished terminal.
+					if (exited) {
+						try { await native.closeTerminal(parent, worker.terminal, bridge.dir); }
+						catch (error) { warn(`Could not reclaim terminal:${worker.terminal}: ${short(String(error), 240)}`); }
+					}
+					try { await bridge.close(); }
+					catch (error) { warn(`Could not close worker bridge: ${short(String(error), 240)}`); }
+					finally { workers.delete(id); }
+				})();
+			},
+		};
+		try {
+			signal?.throwIfAborted();
+			const address = await native.launchTerminal({
+				parent, dir: bridge.dir, cwd, model, thinkingLevel,
+				agent: { name: agent.name, systemPrompt: agent.systemPrompt, tools: agent.tools },
+			});
+			if (!/^t[0-9a-z]+$/.test(address) || address === parent) throw new Error("Invalid Herdr child terminal address");
+			worker.terminal = address;
+			workers.set(id, worker);
+			await bridge.bind(address);
+			return worker;
+		} catch (error) {
+			await worker.close();
+			throw error;
+		}
+	}
+	return {
+		launch, forget,
+		nextTaskId: () => String(++sequence),
+		get: (id: string) => workers.get(id),
+		close: () => Promise.all([...workers.values()].map((worker) => worker.close())),
+	};
+}
+
 async function runNativeAgent(
 	native: NativeDispatch,
-	openBridges: Set<() => Promise<void>>,
+	sessions: ReturnType<typeof nativeSessions>,
 	parent: string,
 	defaults: DispatchDefaults,
 	{ agent, cwd }: ResolvedAgent,
@@ -703,26 +782,16 @@ async function runNativeAgent(
 	if (!agent || signal?.aborted) return createUnstartedResult(agentName, task, step, "skipped", "Canceled before starting");
 	const result = createUnstartedResult(agentName, task, step, "pending");
 	const model = agent.model ?? defaults.model;
-	Object.assign(result, { agentSource: agent.source, model, status: "running", action: "Starting Pi" });
+	Object.assign(result, { agentSource: agent.source, model, status: "running", action: defaults.worker ? "Resuming Pi" : "Starting Pi" });
 	const publish = () => onUpdate?.({
 		content: [{ type: "text", text: result.action ?? result.summary ?? result.status }],
 		details: makeDetails([result]),
 	});
-	const id = randomUUID();
+	const id = sessions.nextTaskId();
 	const done = Promise.withResolvers<void>();
-	let bridge: Awaited<ReturnType<typeof createBridge>> | undefined;
-	let terminal: string | undefined;
-	let connected = false;
-	let sent = false;
+	let worker: NativeWorker | undefined;
 	let accepted = false;
-	let ownership: "takeover" | "release" | undefined;
 	let finished = false;
-	let confirmed = false;
-	let finalizing = false;
-	let exiting = false;
-	let requested = false;
-	let reclaiming: Promise<void> | undefined;
-	let closing: Promise<void> | undefined;
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const clearDeadline = () => { clearTimeout(timer); timer = undefined; };
 	const finish = (status: "completed" | "failed" | "aborted", reason?: string) => {
@@ -730,7 +799,8 @@ async function runNativeAgent(
 		finished = true;
 		clearDeadline();
 		inboxes.delete(result);
-		delete result.terminal;
+		if (worker?.handle === onEvent && worker.connected) result.resumeId = worker.id;
+		else delete result.terminal;
 		delete result.action;
 		result.status = status;
 		result.errorMessage = reason;
@@ -741,80 +811,23 @@ async function runNativeAgent(
 		if (finished || timer) return;
 		timer = setTimeout(() => finish(signal?.aborted ? "aborted" : "failed", reason), native.replyTimeoutMs ?? 5000);
 	};
-	const closeBridge = () => closing ??= (async () => {
-		try { await bridge?.close(); }
-		catch (error) {
-			result.cleanupWarning = [result.cleanupWarning, `Could not close worker bridge: ${short(String(error), 240)}`].filter(Boolean).join("\n");
-		} finally { openBridges.delete(disposeBridge); }
-	})();
-	const disposeBridge = async () => {
-		await reclaiming;
-		await closeBridge();
-	};
-	const retire = () => {
-		if (!finalizing || !terminal || !bridge || closing) return;
-		if (!exiting && !requested) {
-			if (!connected || ownership === "takeover" || (!confirmed && ownership !== "release")) return;
-			try {
-				bridge.send({ type: "shutdown", id: ownership === "release" ? terminal : id });
-				requested = true;
-			} catch (error) {
-				result.cleanupWarning = `Could not request Pi shutdown for terminal:${terminal}: ${short(String(error), 240)}`;
-				return;
-			}
-		}
-		// A shutdown request is not proof of exit. Herdr may remove only a verified finished child.
-		const address = terminal;
-		const dir = bridge.dir;
-		const issuedBeforeExit = !exiting;
-		return reclaiming ??= native.closeTerminal(parent, address, dir)
-			.catch((error) => {
-				// A quit receipt arriving during the first probe warrants a fresh wait for Herdr.
-				if (issuedBeforeExit && exiting) return native.closeTerminal(parent, address, dir);
-				throw error;
-			}).then(closeBridge, (error) => {
-				result.cleanupWarning = `Could not reclaim terminal:${address}: ${short(String(error), 240)}`;
-			}).finally(() => { reclaiming = undefined; });
-	};
 	const onEvent = (event: WorkerEvent) => {
+		if (finished) return;
 		if (event.type === "disconnected") {
-			connected = false;
-			requested = false;
-			if (sent && !finished) {
-				result.action = "Disconnected; waiting for worker";
-				deadline("Worker disconnected; task was not sent again");
-				publish();
-			}
+			result.action = "Disconnected; waiting for worker";
+			deadline("Worker disconnected; task was not sent again");
+			publish();
 			return;
 		}
-		if (event.type === "reconnected") {
-			connected = true;
-			return; // Connection alone is not proof that this task is still running.
-		}
-		if (event.type === "takeover" && (event.id === id || event.id === terminal)) {
-			ownership = "takeover";
-			requested = false;
+		if (event.type === "takeover" && (event.id === id || event.id === worker?.terminal)) {
 			finish("aborted", "User took over the Pi terminal");
 			return;
 		}
-		if (event.id === terminal && event.type === "release") {
-			connected = true;
-			ownership = "release";
-			requested = false;
-			void retire();
-			return;
-		}
-		if (event.id === terminal && event.type === "exiting") {
-			exiting = true;
+		if (event.type === "exiting" && event.id === worker?.terminal) {
 			finish("aborted", "Pi worker exited");
-			void retire();
 			return;
 		}
-		if (event.id !== id || !sent) return;
-		if (finished) {
-			if (confirmed && event.type === "result" && event.status) void retire();
-			return;
-		}
+		if (event.id !== id) return;
 		if (event.type === "progress" || (event.type === "result" && event.status)) {
 			if (event.contextPercent === undefined) delete result.contextPercent;
 			else result.contextPercent = event.contextPercent;
@@ -826,7 +839,6 @@ async function runNativeAgent(
 			result.action = signal?.aborted ? "Cancel requested" : event.text || "Running";
 			publish();
 		} else if (event.type === "result" && event.status) {
-			confirmed = true;
 			result.usage.cost = event.cost ?? 0;
 			result.usage.turns = Math.max(result.usage.turns, event.turns ?? 0);
 			if (event.status === "completed") result.summary = event.text ?? "";
@@ -840,11 +852,11 @@ async function runNativeAgent(
 		}
 	};
 	const cancel = () => {
-		if (!sent || finished) return;
+		if (finished) return;
 		clearDeadline();
 		deadline("Worker did not confirm cancellation");
-		if (connected) {
-			try { bridge!.send({ type: "cancel", id }); } catch { /* Wait for a result, never replay. */ }
+		if (worker?.connected) {
+			try { worker.send({ type: "cancel", id }); } catch { /* Wait for a result, never replay. */ }
 		}
 		if (!finished) {
 			result.action = "Cancel requested";
@@ -854,57 +866,37 @@ async function runNativeAgent(
 
 	try {
 		publish();
-		bridge = await native.createBridge(onEvent);
-		if (signal?.aborted) {
-			finish("aborted", "Canceled before launch");
-			return result;
-		}
-		const address = await native.launchTerminal({
-			parent, dir: bridge.dir, cwd, model, thinkingLevel: agent.model ? undefined : defaults.thinkingLevel,
-			agent: { name: agent.name, systemPrompt: agent.systemPrompt, tools: agent.tools },
-		});
-		if (!/^t[0-9a-z]+$/.test(address) || address === parent) throw new Error("Invalid Herdr child terminal address");
-		terminal = address;
-		openBridges.add(disposeBridge);
-		connected = true;
-		try { await bridge.bind(terminal); }
-		catch (error) { connected = false; throw error; }
-		if (finished) return result;
+		worker = defaults.worker ?? await sessions.launch(native, parent, agent, cwd, defaults, signal);
 		if (signal?.aborted) {
 			finish("aborted", "Canceled before dispatch");
 			return result;
 		}
-		result.terminal = terminal;
+		if (!worker.connected || worker.parent !== parent) throw new Error("Pi worker is disconnected.");
+		if (worker.manual) throw new Error("Pi worker is under manual control. Use /release in its terminal.");
+		if (worker.handle) throw new Error("Pi worker is busy.");
+		worker.handle = onEvent;
+		sessions.forget(worker.terminal);
+		result.terminal = worker.terminal;
 		result.action = "Waiting for worker to accept task";
 		inboxes.set(result, (text) => {
-			if (!connected || !accepted || signal?.aborted) throw new Error("Pi worker is not ready for steering.");
-			bridge!.send({ type: "steer", id, text });
+			if (!worker?.connected || !accepted || signal?.aborted) throw new Error("Pi worker is not ready for steering.");
+			worker.send({ type: "steer", id, text });
 		});
 		signal?.addEventListener("abort", cancel, { once: true });
-		ownership = undefined;
-		sent = true;
 		deadline("Worker did not acknowledge the task");
-		bridge.send({ type: "task", id, text: task });
+		worker.send({ type: "task", id, text: task });
 		publish();
 		await done.promise;
 	} catch (error) {
 		finish(signal?.aborted ? "aborted" : "failed", String(error));
 	} finally {
 		signal?.removeEventListener("abort", cancel);
-		if (!terminal) await closeBridge();
-		else {
-			// Keep the socket and ownership record available for /release even after the job ends.
-			finalizing = true;
-			const cleanup = retire();
-			if (cleanup) await cleanup;
-			else result.cleanupWarning ??= `Kept terminal:${terminal}; ${ownership === "takeover" ? "user took over" : "worker did not confirm it was safe to close"}.`;
-		}
+		if (worker?.handle === onEvent) worker.handle = undefined;
 	}
 	return result;
 }
 
 function createRuntime(native: NativeDispatch) {
-	const openBridges = new Set<() => Promise<void>>();
 	let active = 0;
 	const queue: Array<() => void> = [];
 	const release = () => {
@@ -944,7 +936,7 @@ function createRuntime(native: NativeDispatch) {
 			// Checkpoints and hard turn budgets belong to the JSON transport.
 			const generation = sessionGeneration;
 			const result = parent && agent && !defaults.previous && agent.maxTurns === undefined && agent.tools !== null
-				? await runNativeAgent(native, openBridges, parent, ...args)
+				? await runNativeAgent(native, sessions, parent, ...args)
 				: await runSingleAgentUnrestricted(...args);
 			if (generation === sessionGeneration && result.usage.cost > 0) {
 				pendingCost += result.usage.cost;
@@ -970,8 +962,9 @@ function createRuntime(native: NativeDispatch) {
 		checkpoints.set(id, checkpoint);
 		return id;
 	};
+	const hasResume = (id: string) => checkpoints.has(id) || sessions.get(id) !== undefined;
 	const refreshResume = (result: SingleResult) => {
-		if (result.resumeId && !checkpoints.has(result.resumeId)) {
+		if (result.resumeId && !hasResume(result.resumeId)) {
 			delete result.resumeId;
 			result.resumeUnavailable = "expired";
 		}
@@ -979,6 +972,7 @@ function createRuntime(native: NativeDispatch) {
 	const resumeInfo = (result?: SingleResult) => result?.resumeId ? { resumeId: result.resumeId } :
 		result?.resumeUnavailable ? { resumeUnavailable: result.resumeUnavailable } : {};
 	const tasksView = createTasksView();
+	const sessions = nativeSessions(tasksView.forgetTerminal, enqueueNotification);
 	const childNotifications = createChildNotifications(enqueueNotification, tasksView.reference);
 	const snapshots = new Map<string, Snapshot>();
 	const jobs = new Map<string, {
@@ -1069,7 +1063,7 @@ function createRuntime(native: NativeDispatch) {
 		scheduleNotifications();
 	}
 	return {
-		jobs, snapshots, checkpoints, tasksView, runSingleAgent, saveCheckpoint, refreshResume, resumeInfo,
+		jobs, snapshots, checkpoints, sessions, hasResume, tasksView, runSingleAgent, saveCheckpoint, refreshResume, resumeInfo,
 		clearJob, retainFinished, conclusion, concise, childNotifications, enqueueNotification,
 		get generation() { return sessionGeneration; },
 		attach(pi: ExtensionAPI, ctx?: ExtensionContext, dispatch = native) {
@@ -1101,7 +1095,7 @@ function createRuntime(native: NativeDispatch) {
 			jobs.clear();
 			for (const job of active) job.controller.abort();
 			await Promise.all([clearTasks, ...active.map((job) => job.completion)]);
-			await Promise.all([...openBridges].map((close) => close()));
+			await sessions.close();
 		},
 	};
 }
@@ -1132,7 +1126,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		const manager = ctx.sessionManager;
 		session = manager && { manager, id: manager.getSessionId() };
 		const previous = manager && takeHandoff(manager);
-		if (previous && event.reason === "reload" && previous.id === session?.id) runtime = previous.runtime;
+		if (previous?.runtime.sessions && event.reason === "reload" && previous.id === session?.id) runtime = previous.runtime;
 		else if (previous) await previous.runtime.close();
 		runtime.attach(pi, ctx, native);
 	});
@@ -1156,7 +1150,12 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 	pi.registerCommand("tasks", {
 		description: runtime.tasksView.command.description,
 		async handler(args, ctx) {
-			if (!retired) await runtime.tasksView.command.handler(args, ctx);
+			if (retired) return;
+			await runtime.tasksView.command.handler(args, ctx, async (resume, task) => {
+				const result = await subagent.execute("tasks", { resume, task, background: true }, undefined, undefined, ctx);
+				const first = result.content[0];
+				if (first?.type === "text") ctx.ui.notify(first.text, result.details.isError ? "warning" : "info");
+			});
 		},
 	});
 
@@ -1177,7 +1176,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 				content: [{ type: "text", text }], details,
 			});
 			if (retired) return statusText("Use the reloaded subagent extension.");
-			const { checkpoints, snapshots, jobs, tasksView, clearJob, refreshResume, resumeInfo, concise, conclusion } = runtime;
+			const { hasResume, snapshots, jobs, tasksView, clearJob, refreshResume, resumeInfo, concise, conclusion } = runtime;
 			if (params.snapshot !== undefined && (params.offset === undefined || params.offset === 0 || params.clear || params.cancel)) {
 				return statusText("A snapshot requires a nonzero offset and cannot be combined with cancel or clear.");
 			}
@@ -1220,7 +1219,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			};
 			if (params.snapshot) {
 				const entry = snapshots.get(params.snapshot);
-				if (!entry || entry.resumeIds.some((id) => !checkpoints.has(id))) {
+				if (!entry || entry.resumeIds.some((id) => !hasResume(id))) {
 					snapshots.delete(params.snapshot);
 					return statusText("Unknown or expired snapshot. Restart with offset: 0.");
 				}
@@ -1305,7 +1304,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		if (details?.isError) return { isError: true };
 	});
 
-	pi.registerTool({
+	const subagent = {
 		name: "subagent",
 		label: "Subagent",
 		description: [
@@ -1319,7 +1318,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		],
 		parameters: SubagentParams,
 
-		async execute(_toolCallId, params, signal, onUpdate, ctx): Promise<AgentToolResult<SubagentDetails>> {
+		async execute(_toolCallId, params, signal, onUpdate, ctx: ExtensionContext): Promise<AgentToolResult<SubagentDetails>> {
 			if (retired) return {
 				content: [{ type: "text", text: "Use the reloaded subagent extension." }],
 				details: { mode: "single", results: [], isError: true },
@@ -1328,12 +1327,17 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			const binding = bindingVersion;
 			const generation = current.generation;
 			const { checkpoints, jobs, tasksView, runSingleAgent, saveCheckpoint, refreshResume, retainFinished, childNotifications, enqueueNotification } = current;
-			const previous = params.resume ? checkpoints.get(params.resume) : undefined;
+			const worker = params.resume ? current.sessions.get(params.resume) : undefined;
+			const checkpoint = params.resume ? checkpoints.get(params.resume) : undefined;
+			const previous = worker ?? checkpoint;
 			if (params.resume !== undefined) {
 				const invalidResume = (text: string): AgentToolResult<SubagentDetails> => ({
 					content: [{ type: "text", text }], details: { mode: "single", results: [], isError: true },
 				});
 				if (!previous) return invalidResume("Unknown or expired resume ID.");
+				if (worker && (!worker.connected || worker.parent !== herdrParent(ctx.mode))) return invalidResume("Pi worker is disconnected.");
+				if (worker?.manual) return invalidResume("Pi worker is under manual control. Use /release in its terminal.");
+				if (worker?.handle) return invalidResume("Pi worker is busy.");
 				if (typeof params.task !== "string" || !params.task.trim() || params.agent !== undefined || params.agentScope !== undefined || params.cwd !== undefined || params.chain !== undefined || params.tasks !== undefined) {
 					return invalidResume("Resume requires a task and cannot change agent, scope, cwd, or dispatch mode.");
 				}
@@ -1341,7 +1345,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			}
 			const agentScope: AgentScope = params.agentScope ?? "user";
 			const dispatchDefaults: DispatchDefaults = {
-				previous, save: (checkpoint) => generation === current.generation ? saveCheckpoint(checkpoint) : undefined,
+				worker, previous: checkpoint, save: (checkpoint) => generation === current.generation ? saveCheckpoint(checkpoint) : undefined,
 				model: previous?.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
 				thinkingLevel: previous ? previous.thinkingLevel : ctx.thinkingLevel,
 			};
@@ -1438,7 +1442,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			}
 
 			const background = params.background ?? (ctx.mode === "tui" || ctx.mode === "rpc");
-			const parent = background ? herdrParent(ctx.mode) : undefined;
+			const parent = worker?.parent ?? (background ? herdrParent(ctx.mode) : undefined);
 			const run = async (signal: AbortSignal | undefined, onUpdate: OnUpdateCallback | undefined): Promise<AgentToolResult<SubagentDetails>> => {
 				if (params.chain && params.chain.length > 0) {
 					const results: SingleResult[] = [];
@@ -1650,7 +1654,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 					if (handles.length) result.content.push({ type: "text", text: `resumeId by child index: ${handles.join(", ")}` });
 					return result;
 				} finally {
-					tasksView.delete(id);
+					tasksView.finishForeground(id);
 				}
 			}
 			if (!ctx.hasUI) return { content: [{ type: "text", text: "Background subagents require a UI-capable session; use foreground execution instead." }], details: makeDetails("single", true)([]) };
@@ -1702,9 +1706,6 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 				jobs.set(id, job);
 				publishJob();
 				const evicted = retainFinished(id, job.details, job.output ?? "");
-				for (const { cleanupWarning } of job.details.results) {
-					if (cleanupWarning) enqueueNotification(`Subagent ${id}: ${cleanupWarning}`);
-				}
 				if (evicted.length) enqueueNotification(`History limit: released results for ${evicted.join(", ")}.`);
 			});
 			return { content: [{ type: "text", text: `Background subagent job: ${id}` }], details: makeDetails(mode)([]) };
@@ -2073,5 +2074,6 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			const text = result.content[0];
 			return new Text(text?.type === "text" ? text.text : "(no output)", 0, 0);
 		},
-	});
+	} satisfies ToolDefinition<typeof SubagentParams, SubagentDetails>;
+	pi.registerTool(subagent);
 }

@@ -10,12 +10,22 @@ type Child = {
 	status: string;
 	terminal?: string;
 	contextPercent?: number;
+	resumeId?: string;
 	action?: string;
 	summary?: string;
 	messages: Message[];
 	usage: { turns: number; input: number; output: number; cacheRead: number; cacheWrite: number };
 };
-type Entry = { number: number; task: string; child: Child; started?: number; ended?: number; checked?: number; warned?: boolean };
+type Entry = {
+	number: number;
+	task: string;
+	child: Child;
+	started?: number;
+	ended?: number;
+	checked?: number;
+	warned?: boolean;
+	foreground?: boolean;
+};
 
 function repeatedCalls(messages: Message[]) {
 	let previous: string | undefined;
@@ -96,10 +106,11 @@ export function createTasksView() {
 	let next = 1;
 	let session = 0;
 	let label: ReturnType<typeof createChildrenLabel> | undefined;
+	const priority = (child: Child) => child.status === "running" ? 2 : child.status === "pending" ? 1 : 0;
 	const visible = () => {
 		return [...tasks.values()].flat()
-			.filter(({ child }) => child.status === "running" || child.status === "pending")
-			.sort((a, b) => Number(b.child.status === "running") - Number(a.child.status === "running") || b.number - a.number)
+			.filter(({ child }) => child.terminal || child.status === "running" || child.status === "pending")
+			.sort((a, b) => priority(b.child) - priority(a.child) || b.number - a.number)
 			.slice(0, LABEL_CHILD_LIMIT)
 			.sort((a, b) => a.number - b.number);
 	};
@@ -108,16 +119,16 @@ export function createTasksView() {
 		agent: labelPreview(entry.child.agent, 40),
 		status: entry.child.status,
 		task: labelPreview(entry.task, 80),
-		action: childAction(entry.child, labelPreview),
+		action: entry.ended === undefined ? childAction(entry.child, labelPreview) : "Idle",
 		turns: entry.child.usage.turns,
 		elapsed: elapsed(entry),
 		terminal: entry.child.terminal,
 		contextPercent: entry.child.contextPercent,
 	}));
 	const changed = () => label?.changed();
-	const command: Parameters<ExtensionAPI["registerCommand"]>[1] = {
-		description: "List subagents, show usage (/tasks N), or queue an instruction (/tasks N text)",
-		handler: async (args, ctx) => {
+	const command = {
+		description: "List subagents, show usage (/tasks N), or steer or resume a worker (/tasks N text)",
+		handler: async (args, ctx, resume?: (id: string, task: string) => Promise<void>) => {
 			const entries = [...tasks.values()].flat();
 			if (!args.trim()) return ctx.ui.notify(entries.map(taskLine).join("\n") || "No subagent tasks.", "info");
 			const match = /^([1-9]\d*)(?:\s+([\s\S]+))?$/.exec(args.trim());
@@ -128,8 +139,9 @@ export function createTasksView() {
 			if (!match[2]) {
 				const u = child.usage;
 				const tokens = `input ${u.input}, output ${u.output}, cache read ${u.cacheRead}, cache write ${u.cacheWrite}`;
-				return ctx.ui.notify(`${taskLine(entry)}\nTurns: ${u.turns} | Tokens: ${tokens}`, "info");
+				return ctx.ui.notify(`${taskLine(entry)}\nTurns: ${u.turns} | ${child.contextPercent === undefined ? `Tokens: ${tokens}` : `Context: ${child.contextPercent}%`}`, "info");
 			}
+			if (child.terminal && child.resumeId && resume) return resume(child.resumeId, match[2]);
 			const send = inboxes.get(child);
 			if (!send || child.status !== "running") {
 				const hint = child.status === "pending" ? "Wait until it starts." : "Use resume if a checkpoint is available.";
@@ -154,7 +166,7 @@ export function createTasksView() {
 				ctx.ui.notify(`Task #${number}: not queued. ${String(error)}`, "warning");
 			}
 		},
-	};
+	} satisfies Parameters<ExtensionAPI["registerCommand"]>[1];
 	return {
 		command,
 		attach(pi: ExtensionAPI, ctx?: { mode: ExtensionContext["mode"]; ui?: ExtensionContext["ui"] }) {
@@ -200,6 +212,22 @@ export function createTasksView() {
 				entries[i] = entry;
 			}
 			tasks.set(id, entries);
+			changed();
+		},
+		finishForeground(id: string) {
+			// Only a single native resume can leave a live foreground worker.
+			const entry = tasks.get(id)?.[0];
+			if (entry?.child.terminal && entry.child.resumeId) entry.foreground = true;
+			else if (tasks.delete(id)) changed();
+		},
+		forgetTerminal(terminal: string) {
+			for (const [id, entries] of tasks) {
+				for (const entry of entries) {
+					if (entry.child.terminal !== terminal) continue;
+					delete entry.child.terminal;
+					if (entry.foreground) tasks.delete(id);
+				}
+			}
 			changed();
 		},
 		delete(id: string) {

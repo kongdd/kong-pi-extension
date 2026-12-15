@@ -47,7 +47,7 @@ function harness(cwd: string) {
 	const workers: Array<{
 		terminal: string; commands: WorkerCommand[]; event(update: FixtureEvent): void;
 	}> = [];
-	const flags = { bindError: false, cleanupError: false, cleanupGate: undefined as Promise<void> | undefined };
+	const flags = { bindError: false, cleanupError: false };
 	const api: NonNullable<Parameters<typeof register>[1]> = {
 		replyTimeoutMs: 900,
 		async createBridge(receive) {
@@ -56,7 +56,7 @@ function harness(cwd: string) {
 			const terminal = `t${index + 10}`;
 			const dir = `fixture-${index}`;
 			calls.push(`create:${dir}`);
-			workers.push({ terminal, commands, event: ({ id = commands[0]?.id ?? terminal, ...event }) => receive({ id, ...event } as WorkerEvent) });
+			workers.push({ terminal, commands, event: ({ id = commands.at(-1)?.id ?? terminal, ...event }) => receive({ id, ...event } as WorkerEvent) });
 			return {
 				dir,
 				async bind(address) {
@@ -78,7 +78,6 @@ function harness(cwd: string) {
 			expect(parent).toBe("t7");
 			expect(workers[Number(dir.split("-")[1])].terminal).toBe(terminal);
 			calls.push(`reclaim:${terminal}`);
-			await flags.cleanupGate;
 			if (flags.cleanupError) throw new Error("fixture cleanup failed");
 		},
 	};
@@ -141,7 +140,7 @@ function harness(cwd: string) {
 const params = { agent: "native", task: "Inspect" };
 
 test("Herdr tasks bind before dispatch, retain results across reload and expose only live terminal addresses", async () => {
-	await fixture(async ({ runners: [old, next], calls, dispatches, workers, labels, notices, messages, flags, costs }) => {
+	await fixture(async ({ runners: [old, next], calls, dispatches, workers, labels, notices, messages, costs }) => {
 		await old.start();
 		const id = await old.dispatch(params);
 		const worker = await until(() => workers[0]?.commands.length ? workers[0] : undefined);
@@ -157,37 +156,71 @@ test("Herdr tasks bind before dispatch, retain results across reload and expose 
 		expect(notices.at(-1)).toContain("delivery is not confirmed");
 		expect(worker.commands.at(-1)).toMatchObject({ type: "steer", id: worker.commands[0].id, text: "verify again" });
 		await old.stop("reload");
-		const cleanup = Promise.withResolvers<void>();
-		flags.cleanupGate = cleanup.promise;
-		try {
-			worker.event({ type: "result", status: "completed", text: "Actual answer", cost: 0.123, turns: 3, contextPercent: 17 });
-			await next.start("reload");
-			const notice = await until(() => messages.find(({ text }) => text.includes(id)));
-			expect(notice).toEqual({ runner: 1, text: `Subagent ${id} #1 (native): completed — Actual answer` });
-			expect((await next.status({ id })).status).toBe("running");
-		} finally {
-			cleanup.resolve();
-		}
-		await until(async () => (await next.status({ id })).status === "completed");
+		worker.event({ type: "result", status: "completed", text: "Actual answer", cost: 0.123, turns: 3, contextPercent: 17 });
+		await next.start("reload");
+		const notice = await until(() => messages.find(({ text }) => text.includes(id)));
+		const { resumeId } = await next.status({ id });
+		expect(resumeId).toBeTruthy();
+		expect(notice).toEqual({ runner: 1, text: `Subagent ${id} #1 (native): completed — Actual answer [resume: ${resumeId} · context 17%]` });
 		expect((await next.status({ id, taskIndex: 0 })).conclusion).toBe("Actual answer");
 		expect(costs).toEqual([0.123]);
 		expect(await next.childDetails(id)).toHaveProperty("contextPercent", 17);
-		expect((await next.status({ id, taskIndex: 0 })).address).toBeUndefined();
-		expect(labels.at(-1)).toBe("");
-		expect(calls.slice(-3)).toEqual(["send:shutdown", "reclaim:t10", "close:fixture-0"]);
-		expect(worker.commands.at(-1)).toEqual({ type: "shutdown", id: worker.commands[0].id });
-		await Bun.sleep(120);
+		expect((await next.status({ id, taskIndex: 0 })).address).toBe("terminal:t10");
+		await until(() => labels.at(-1)?.includes('"action":"Idle"'));
+		expect(calls).not.toContain("reclaim:t10");
 		expect(messages).toHaveLength(1);
+
+		const resumed = await next.dispatch({ resume: resumeId, task: "Follow up" });
+		expect(worker.commands.at(-1)).toMatchObject({ type: "task", text: "Follow up" });
+		expect(worker.commands.at(-1)!.id).not.toBe(worker.commands[0].id);
+		expect(workers).toHaveLength(1);
+		expect((await next.status({ id, taskIndex: 0 })).address).toBeUndefined();
+		worker.event({ type: "result", id: worker.commands[0].id, status: "completed", text: "stale" });
+		expect((await next.status({ id: resumed })).status).toBe("running");
+		await next.dispatch({ resume: resumeId, task: "Concurrent" });
+		expect(worker.commands).toHaveLength(3); // two tasks and one steer
+		worker.event({ type: "result", status: "completed", text: "Follow-up answer" });
+		await until(async () => (await next.status({ id: resumed })).status === "completed");
+		expect(await next.status({ id: resumed })).toMatchObject({ resumeId, conclusion: "Follow-up answer" });
+		await next.status({ id, clear: true });
+		expect((await next.status({ id: resumed })).resumeId).toBe(resumeId);
+		worker.event({ type: "exiting", id: worker.terminal });
+		await until(() => calls.includes("close:fixture-0"));
+		expect((await next.status({ id: resumed })).resumeUnavailable).toBe("expired");
+		expect(worker.commands.map(c => c.type)).not.toContain("shutdown");
 
 		const nextId = await next.dispatch(params);
 		const nextWorker = await until(() => workers[1]?.commands.length ? workers[1] : undefined);
 		nextWorker.event({ type: "result", status: "completed" });
 		await until(async () => (await next.status({ id: nextId })).status === "completed");
-		expect(dispatches).toEqual(["launch:0", "close:0", "launch:1", "close:1"]);
+		expect(dispatches).toEqual(["launch:0", "close:0", "launch:1"]);
 	});
 });
 
-test("takeover vetoes automatic shutdown; /release still reaches the retained bridge", async () => {
+test("a foreground continuation stays available to /tasks only until the next dispatch", async () => {
+	await fixture(async ({ runners: [master], workers, labels, notices }) => {
+		await master.start();
+		const id = await master.dispatch(params);
+		const worker = await until(() => workers[0]?.commands.length ? workers[0] : undefined);
+		worker.event({ type: "result", status: "completed", text: "First" });
+		const resume = await until(async () => (await master.status({ id })).resumeId);
+
+		const foreground = master.dispatch({ resume, task: "Second", background: false });
+		await until(() => worker.commands.length === 2);
+		expect(Number(worker.commands[1].id)).toBeGreaterThan(Number(worker.commands[0].id));
+		worker.event({ type: "result", status: "completed", text: "Second answer" });
+		await foreground;
+		await until(() => labels.at(-1)?.includes('"action":"Idle"') && labels.at(-1)?.includes('"n":2'));
+		await master.tasks("2 Third");
+		expect(worker.commands.at(-1)).toMatchObject({ type: "task", text: "Third" });
+		expect(workers).toHaveLength(1);
+		await master.tasks("2");
+		expect(notices.at(-1)).toContain("Unknown task #2");
+		worker.event({ type: "result", status: "completed", text: "Third answer" });
+	});
+});
+
+test("takeover blocks new tasks until /release; only an exit reclaims the terminal", async () => {
 	await fixture(async ({ runners: [master], calls, workers, flags }) => {
 		await master.start();
 		const id = await master.dispatch(params);
@@ -202,16 +235,23 @@ test("takeover vetoes automatic shutdown; /release still reaches the retained br
 		expect(worker.commands).toHaveLength(1);
 		expect(calls).not.toContain("reclaim:t10");
 		expect(calls).not.toContain("close:fixture-0");
+		const resume = (await master.status({ id })).resumeId;
+		await master.dispatch({ resume, task: "Manual" });
+		expect(worker.commands).toHaveLength(1);
 		worker.event({ type: "release", id: worker.terminal });
+		await master.tasks("1 After release");
+		const resumed = (await master.status({}))[0].id;
+		expect(worker.commands.at(-1)).toMatchObject({ type: "task", text: "After release" });
+		worker.event({ type: "exiting", id: worker.terminal });
 		await until(() => calls.includes("close:fixture-0"));
-		expect(worker.commands.at(-1)).toEqual({ type: "shutdown", id: worker.terminal });
-		expect(calls.slice(-3)).toEqual(["send:shutdown", "reclaim:t10", "close:fixture-0"]);
+		expect((await master.status({ id: resumed })).status).toBe("aborted");
+		expect(calls.slice(-2)).toEqual(["reclaim:t10", "close:fixture-0"]);
 
 		flags.bindError = true;
 		const failed = await master.dispatch(params);
 		await until(async () => (await master.status({ id: failed })).status === "failed");
 		expect(workers[1].commands).toEqual([]);
-		expect(calls).not.toContain("close:fixture-1");
+		expect(calls).toContain("close:fixture-1");
 		expect(calls).not.toContain("reclaim:t11");
 
 		flags.bindError = false;
@@ -227,8 +267,27 @@ test("takeover vetoes automatic shutdown; /release still reaches the retained br
 		await until(() => calls.includes("close:fixture-2"));
 		expect(third.commands).toHaveLength(1); // A voluntary exit needs no shutdown request.
 		await master.stop();
-		expect(calls).toContain("close:fixture-1"); // Runtime teardown closes bridges, not live terminals.
 		expect(calls).not.toContain("reclaim:t11");
+	});
+});
+
+test("idle workers survive reconnect but a sidebar kill expires their handles without losing results", async () => {
+	await fixture(async ({ runners: [master], workers, calls }) => {
+		await master.start();
+		const id = await master.dispatch(params);
+		const worker = await until(() => workers[0]?.commands.length ? workers[0] : undefined);
+		worker.event({ type: "result", status: "completed", text: "Saved" });
+		await until(async () => (await master.status({ id })).status === "completed");
+		const { resumeId } = await master.status({ id });
+		worker.event({ type: "disconnected", id: "" });
+		worker.event({ type: "reconnected", id: "" });
+		expect((await master.status({ id })).resumeId).toBe(resumeId);
+		worker.event({ type: "disconnected", id: "" }); // A hard kill has no quit receipt.
+		await until(() => calls.includes("close:fixture-0"));
+		const child = await master.status({ id, taskIndex: 0 });
+		expect(child).toMatchObject({ status: "completed", conclusion: "Saved", resumeUnavailable: "expired" });
+		expect(child.address).toBeUndefined();
+		expect(calls).not.toContain("reclaim:t10");
 	});
 });
 
@@ -259,7 +318,7 @@ test("chain forwards native output, cancellation waits for the matching result, 
 		const next = await until(() => workers[1]?.commands.length ? workers[1] : undefined);
 		expect(next.commands[0].text).toBe("Verify evidence");
 		await until(() => lines().length);
-		expect(lines()).toEqual([`Subagent ${id} #1 (native): completed — evidence`]);
+		expect(lines()[0]).toStartWith(`Subagent ${id} #1 (native): completed — evidence [resume: `);
 		next.event({ type: "accepted" });
 		await master.status({ id, cancel: true });
 		expect(next.commands.at(-1)).toEqual({ type: "cancel", id: next.commands[0].id });
@@ -269,8 +328,9 @@ test("chain forwards native output, cancellation waits for the matching result, 
 		await until(async () => (await master.status({ id })).status === "aborted");
 		expect((await master.status({ id, taskIndex: 1 })).conclusion).toBe("Canceled by fixture");
 		expect((await master.status({ id, taskIndex: 2 })).status).toBe("skipped");
+		next.event({ type: "exiting", id: next.terminal });
 		await until(() => lines().some((line) => line.includes("Could not reclaim terminal:t11")));
-		expect(lines().filter((line) => !line.includes("Could not reclaim"))).toEqual([
+		expect(lines().filter((line) => !line.includes("Could not reclaim")).map(line => line.split(" [resume:")[0])).toEqual([
 			`Subagent ${id} #1 (native): completed — evidence`,
 			`Subagent ${id} #2 (native): aborted — Canceled by fixture`,
 		]);

@@ -7,6 +7,7 @@ import { TextDecoder } from "node:util";
 import { maxFrame, readJsonlFrames } from "./native-jsonl.ts";
 
 const customType = "pi-lite-native-task";
+const receiptLimit = 16; // At most 1 MiB of result frames per worker.
 const lifecycleKey = Symbol.for("pi-subagents-lite.native-worker");
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -25,6 +26,8 @@ type State = {
 	bridge?: Bridge;
 	attached?: boolean;
 	ownership?: Reply;
+	thread?: string;
+	sequence?: number;
 	outcomes: Map<string, string>;
 	latest?: string;
 };
@@ -115,6 +118,7 @@ export default function nativeWorker(pi: ExtensionAPI) {
 		if (!state || !task) return;
 		const raw = replyLine({ type: "result", id: task.id, turns: task.turns, cost: task.cost || undefined, status, text, contextPercent: contextPercent() });
 		state.outcomes.set(task.id, raw);
+		while (state.outcomes.size > receiptLimit) state.outcomes.delete(state.outcomes.keys().next().value!);
 		state.latest = raw;
 		task = undefined;
 		clearInterval(startup);
@@ -130,6 +134,7 @@ export default function nativeWorker(pi: ExtensionAPI) {
 	function takeOver() {
 		if (!state || state.ownership?.type === "takeover") return;
 		clearTimeout(shutdownTimer);
+		state.thread = undefined;
 		state.ownership = { type: "takeover", id: task?.id ?? terminal };
 		emit(state.ownership);
 		cancel();
@@ -183,9 +188,17 @@ export default function nativeWorker(pi: ExtensionAPI) {
 			if (!text?.trim()) return rejected(id, "Task text is required.");
 			if (state.ownership?.type === "takeover") return rejected(id, "Worker is under manual control.");
 			if (task || !ctx.isIdle() || ctx.hasPendingMessages()) return rejected(id, "Pi is busy.");
+			// New masters issue increasing IDs. Never execute an evicted request twice.
+			const sequence = Number(id);
+			if (Number.isSafeInteger(sequence)) {
+				if (sequence <= (state.sequence ?? 0)) return rejected(id, "Task receipt expired.");
+				state.sequence = sequence;
+			}
 			clearTimeout(shutdownTimer);
 			state.ownership = undefined;
-			task = { id, key: randomUUID(), turns: 0, cost: 0 };
+			// Reuse only this uninterrupted sequence of delegated turns, never manual history.
+			state.thread ??= randomUUID();
+			task = { id, key: state.thread, turns: 0, cost: 0 };
 			emit({ type: "accepted", id });
 			try {
 				// The API is fire-and-forget; an exception before agent_start may have no settled event.
@@ -239,7 +252,7 @@ export default function nativeWorker(pi: ExtensionAPI) {
 
 	pi.on("session_start", (_event, current) => {
 		if (current.mode !== "tui") return;
-		const states = globals[lifecycleKey] ??= new Map();
+		const states = globals[lifecycleKey] ??= new Map<string, State>();
 		const existing = states.get(dir) ?? { outcomes: new Map<string, string>() };
 		if (existing.attached) return;
 		state = existing;
@@ -254,6 +267,7 @@ export default function nativeWorker(pi: ExtensionAPI) {
 	});
 	pi.on("session_shutdown", async (event) => {
 		if (!state) return;
+		if (event.reason !== "quit" && event.reason !== "reload") takeOver();
 		finish("aborted");
 		if (event.reason === "quit") emit({ type: "exiting", id: terminal });
 		clearTimeout(reconnect);
@@ -301,7 +315,7 @@ export default function nativeWorker(pi: ExtensionAPI) {
 			|| (m.role === "custom" && owns(m, key))) };
 	});
 	pi.on("turn_end", ({ message }) => {
-		if (!task?.bound || task.cancelled || task.failed) return;
+		if (!task?.bound || task.cancelled || task.failed || message.role !== "assistant") return;
 		const cost = message.usage?.cost?.total;
 		if (Number.isFinite(cost) && cost > 0) task.cost += cost;
 		task.turns++;
@@ -320,7 +334,7 @@ export default function nativeWorker(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("release", {
-		description: "Release manual control and let the master retire this Pi worker",
+		description: "Release manual control for new tasks from the master",
 		async handler(_args, current) {
 			if (!state || stopping) return;
 			if (!ready || !socket?.writable || socket.destroyed) {

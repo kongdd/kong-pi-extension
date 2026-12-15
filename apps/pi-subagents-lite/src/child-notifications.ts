@@ -6,6 +6,9 @@ type Child = {
 	agent: string;
 	status: "pending" | "running" | "completed" | "failed" | "partial" | "aborted" | "skipped";
 	summary?: string;
+	terminal?: string;
+	resumeId?: string;
+	contextPercent?: number;
 	errorMessage?: string;
 	messages?: readonly ResultMessage[];
 };
@@ -45,7 +48,9 @@ export function createChildNotifications(enqueue: (text: string) => void, refere
 			children.add(taskIndex);
 			const n = reference?.(jobId, taskIndex)?.n;
 			const label = n === undefined ? `task ${taskIndex + 1}` : `#${n}`;
-			enqueue(`Subagent ${jobId} ${label} (${compact(child.agent, 40)}): ${status} — ${summarize(child)}`);
+			const context = child.contextPercent === undefined ? "" : ` · context ${child.contextPercent}%`;
+			const resume = child.terminal && child.resumeId ? ` [resume: ${child.resumeId}${context}]` : "";
+			enqueue(`Subagent ${jobId} ${label} (${compact(child.agent, 40)}): ${status} — ${summarize(child)}${resume}`);
 			return true;
 		},
 		clearJob(jobId: string) { announced.delete(jobId); },
