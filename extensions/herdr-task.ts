@@ -56,7 +56,11 @@ export default function (pi: ExtensionAPI) {
     return publish(ctx, latest || preview(ctx.sessionManager.getSessionName() || ""));
   }
 
-  pi.on("session_start", refresh);
+  pi.on("session_start", (event, ctx) => {
+    // Herdr can attach remotely without SSH variables in the Pi process.
+    if (ctx.mode === "tui") process.env.PI_CLIPBOARD_OSC52 ??= "1";
+    return refresh(event, ctx);
+  });
   pi.on("session_tree", refresh);
   pi.on("session_info_changed", (event, ctx) => {
     if (!latest) return refresh(event, ctx);
