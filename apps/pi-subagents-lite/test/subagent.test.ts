@@ -20,7 +20,14 @@ const handlers: Record<string, Function> = {};
 const notifications: any[] = [];
 const pi = {
   sendMessage(message: any, options: any) { notifications.push({ message, options }); },
-  registerTool(value: any) { if (value.name === "subagent") tool = value; else if (value.name === "subagent_status") statusTool = value; },
+  registerTool(value: any) {
+    if (value.name === "subagent_status") statusTool = value;
+    // The fixture uses fake-pi.js to exercise the JSON transport.
+    if (value.name === "subagent") tool = {
+      ...value,
+      execute: (id: string, params: object, ...rest: any[]) => value.execute(id, { backend: "json", ...params }, ...rest),
+    };
+  },
   registerCommand(name: string, command: any) { if (name === "tasks") tasksCommand = command; },
   on(name: string, handler: Function) { handlers[name] = handler; }
 };

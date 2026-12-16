@@ -1,4 +1,5 @@
 {
+  "maxConcurrency": 128,
   "models": {
     "worker": "openai-codex/gpt-6.2-sol",
     "reviewer": "openai-codex/gpt-6.3-astra",

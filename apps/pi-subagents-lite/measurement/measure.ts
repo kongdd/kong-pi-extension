@@ -28,7 +28,7 @@ try {
   extension(pi as any);
   assert.ok(tools.subagent && tools.subagent_status, "Expected both tools to be registered");
   const schemas = Object.values(tools).map(({ name, description, parameters }) => ({ name, description, parameters }));
-  const dispatchArgs = { agent: "analyst", task: "Review the authentication changes and report any security risks.", background: true };
+  const dispatchArgs = { backend: "json", agent: "analyst", task: "Review the authentication changes and report any security risks.", background: true };
   const dispatch = await tools.subagent.execute("dispatch", dispatchArgs, undefined, undefined, { cwd: root, hasUI: true });
   const id = dispatch.content[0].text.split(": ")[1];
   assert.ok(id, "Dispatch did not return a job id");

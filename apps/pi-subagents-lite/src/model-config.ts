@@ -32,6 +32,20 @@ export function readRoleModels(file = modelConfigPath()): RoleModels {
 	return decode(readSource(file)).models;
 }
 
+// Only the user's config can set the session ceiling. A project cannot raise it.
+export function readMaxConcurrency(ceiling: number, file = modelConfigPath()): number {
+	try {
+		const source = readSource(file);
+		if (source === undefined) return ceiling;
+		const value = record(JSON.parse(source), "配置").maxConcurrency;
+		if (value === undefined) return ceiling;
+		if (typeof value === "number" && Number.isSafeInteger(value) && value > 0) return Math.min(value, ceiling);
+	} catch {
+		// Never turn a broken limit into a large burst of model calls.
+	}
+	return 1;
+}
+
 export function roleOverride(models: RoleModels, role: string): unknown {
 	return Object.hasOwn(models, role) ? models[role] : undefined;
 }

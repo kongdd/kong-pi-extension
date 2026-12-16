@@ -82,7 +82,7 @@ export default function (pi) {
 		const command = (args: string) => master.extensionRunner.getCommand("tasks")!.handler(args, master.extensionRunner.createCommandContext());
 		const query = async (params: object) => (await call("subagent_status", params)).details as any;
 		const page = async (params: object) => JSON.parse((await call("subagent_status", params)).content[0].text);
-		const start = async (task: string) => (await call("subagent", { agent: "one", task })).content[0].text.split(": ")[1];
+		const start = async (task: string) => (await call("subagent", { backend: "json", agent: "one", task })).content[0].text.split(": ")[1];
 		const latest = () => JSON.parse(labels.at(-1)?.raw || "null") as { session: string; children: ChildProgress[] } | null;
 		const ready = (file: string) => existsSync(`${file}.pid`);
 		const checkpoint = await start(`CHECKPOINT 0 ${"x".repeat(6000)}`);

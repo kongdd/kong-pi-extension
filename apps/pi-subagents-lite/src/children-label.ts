@@ -1,7 +1,10 @@
 import { randomBytes } from "node:crypto";
+import { startSdkControl } from "./sdk-control.mjs";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 export type ChildProgress = {
+	backend?: "sdk";
+	id?: string;
 	n: number;
 	agent: string;
 	status: string;
@@ -13,7 +16,11 @@ export type ChildProgress = {
 	contextPercent?: number;
 };
 
-export function createChildrenLabel(exec: ExtensionAPI["exec"], terminal: string, snapshot: () => ChildProgress[]) {
+export function createChildrenLabel(
+	exec: ExtensionAPI["exec"], terminal: string, snapshot: () => ChildProgress[],
+	handle?: Parameters<typeof startSdkControl>[2],
+) {
+	let server: Promise<Awaited<ReturnType<typeof startSdkControl>> | undefined> | undefined;
 	let executor: typeof exec | undefined = exec;
 	const session = randomBytes(6).toString("hex");
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -39,6 +46,12 @@ export function createChildrenLabel(exec: ExtensionAPI["exec"], terminal: string
 			if (!executor) return;
 			dirty = false;
 			const children = snapshot();
+			if (handle && !server && children.some(child => child.backend === "sdk")) {
+				server = startSdkControl(session, terminal, handle).catch(error => {
+					console.warn("SDK task controls unavailable:", error.message);
+					return undefined;
+				});
+			}
 			const value = children.length ? JSON.stringify({ session, children }) : "";
 			if (value === written) return;
 			writing = write(executor, value).then((ok) => {
@@ -85,6 +98,7 @@ export function createChildrenLabel(exec: ExtensionAPI["exec"], terminal: string
 			if (closed) return;
 			closed = true;
 			await detach();
+			await (await server)?.close();
 		},
 	};
 }

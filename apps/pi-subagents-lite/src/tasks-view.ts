@@ -16,7 +16,9 @@ type Child = {
 	messages: Message[];
 	usage: { turns: number; input: number; output: number; cacheRead: number; cacheWrite: number };
 };
+type Control = { id: string; controller: AbortController };
 type Entry = {
+	sdk?: Control;
 	number: number;
 	task: string;
 	child: Child;
@@ -44,6 +46,7 @@ function repeatedCalls(messages: Message[]) {
 	return false;
 }
 const LABEL_CHILD_LIMIT = 32;
+const SDK_LABEL_LIMIT = 128;
 
 export function herdrParent(mode?: ExtensionContext["mode"]) {
 	const id = process.env.HC_TERMINAL_ID;
@@ -108,14 +111,16 @@ export function createTasksView() {
 	let label: ReturnType<typeof createChildrenLabel> | undefined;
 	const priority = (child: Child) => child.status === "running" ? 2 : child.status === "pending" ? 1 : 0;
 	const visible = () => {
+		let sdk = 0, other = 0;
 		return [...tasks.values()].flat()
-			.filter(({ child }) => child.terminal || child.status === "running" || child.status === "pending")
+			.filter(({ sdk, child }) => sdk || child.terminal || child.status === "running" || child.status === "pending")
 			.sort((a, b) => priority(b.child) - priority(a.child) || b.number - a.number)
-			.slice(0, LABEL_CHILD_LIMIT)
+			.filter(entry => entry.sdk ? ++sdk <= SDK_LABEL_LIMIT : ++other <= LABEL_CHILD_LIMIT)
 			.sort((a, b) => a.number - b.number);
 	};
-	const snapshot = (): ChildProgress[] => visible().map((entry) => ({
+	const progress = (entry: Entry): ChildProgress => ({
 		n: entry.number,
+		...(entry.sdk && { backend: "sdk", id: entry.sdk.id }),
 		agent: labelPreview(entry.child.agent, 40),
 		status: entry.child.status,
 		task: labelPreview(entry.task, 80),
@@ -124,7 +129,21 @@ export function createTasksView() {
 		elapsed: elapsed(entry),
 		terminal: entry.child.terminal,
 		contextPercent: entry.child.contextPercent,
-	}));
+	});
+	const snapshot = () => visible().map(progress);
+	function control({ action, id }: { action: "status" | "cancel"; id: string }) {
+		const entry = [...tasks.values()].flat().find(entry => entry.sdk?.id === id);
+		if (!entry?.sdk) return;
+		const { child, sdk } = entry;
+		if (action === "cancel") {
+			if (sdk.controller.signal.aborted || (child.status !== "running" && child.status !== "pending")) return;
+			sdk.controller.abort();
+			return { status: "canceling" };
+		}
+		const message = child.messages.findLast(m => m.role === "assistant");
+		const answer = message?.content.flatMap(p => p.type === "text" ? [p.text] : []).join("\n");
+		return { ...progress(entry), answer: stripTerminalSequences((answer || child.summary || "").slice(0, 4096)) };
+	}
 	const changed = () => label?.changed();
 	const command = {
 		description: "List subagents, show usage (/tasks N), or steer or resume a worker (/tasks N text)",
@@ -141,7 +160,7 @@ export function createTasksView() {
 				const tokens = `input ${u.input}, output ${u.output}, cache read ${u.cacheRead}, cache write ${u.cacheWrite}`;
 				return ctx.ui.notify(`${taskLine(entry)}\nTurns: ${u.turns} | ${child.contextPercent === undefined ? `Tokens: ${tokens}` : `Context: ${child.contextPercent}%`}`, "info");
 			}
-			if (child.terminal && child.resumeId && resume) return resume(child.resumeId, match[2]);
+			if ((child.terminal || entry.sdk) && child.resumeId && resume) return resume(child.resumeId, match[2]);
 			const send = inboxes.get(child);
 			if (!send || child.status !== "running") {
 				const hint = child.status === "pending" ? "Wait until it starts." : "Use resume if a checkpoint is available.";
@@ -152,12 +171,18 @@ export function createTasksView() {
 				const origin = session;
 				ui = ctx.ui;
 				if (!receipt) {
+					entry.task = match[2];
+					changed();
 					ui.notify(`Task #${number}: steering sent to Pi; delivery is not confirmed.`, "info");
 					return;
 				}
 				ui.notify(`Task #${number}: queued for the next turn; current actions are not undone.`, "info");
 				void receipt.then((ok) => {
 					if (session !== origin) return;
+					if (ok && entry.sdk) {
+						entry.task = match[2];
+						changed();
+					}
 					const status = ok ? "instruction delivered." : "ended before delivery; use resume to retry if available.";
 					receipts.push([`Task #${number}: ${status}`, ok ? "info" : "warning"]);
 					flushNotices();
@@ -178,7 +203,7 @@ export function createTasksView() {
 			if (label) return label.attach(exec);
 			const terminal = herdrParent(ctx?.mode);
 			if (!terminal) return;
-			label = createChildrenLabel(exec, terminal, snapshot);
+			label = createChildrenLabel(exec, terminal, snapshot, control);
 			changed();
 		},
 		detach() {
@@ -190,13 +215,13 @@ export function createTasksView() {
 			const entry = tasks.get(id)?.[taskIndex];
 			if (label && entry) return { taskIndex, n: entry.number, ...(entry.child.terminal && { address: `terminal:${entry.child.terminal}` }) };
 		},
-		update(id: string, children: Child[]) {
+		update(id: string, children: Child[], controls?: Control[]) {
 			const entries = tasks.get(id) ?? [];
 			const now = Date.now();
 			for (let i = 0; i < children.length; i++) {
 				const child = children[i];
 				// Keep the unexpanded task: a chain can substitute a worker's full output.
-				const entry: Entry = entries[i] ?? { number: next++, task: child.task, child };
+				const entry: Entry = entries[i] ?? { number: next++, task: child.task, child, sdk: controls?.[i] };
 				entry.child = child;
 				if (child.status === "running" && child.usage.turns >= 5 && entry.checked !== child.usage.turns) {
 					entry.checked = child.usage.turns;
@@ -234,6 +259,7 @@ export function createTasksView() {
 			if (tasks.delete(id)) changed();
 		},
 		clear() {
+			for (const entries of tasks.values()) for (const entry of entries) entry.sdk?.controller.abort();
 			tasks.clear();
 			next = 1;
 			session++;

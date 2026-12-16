@@ -117,7 +117,7 @@ function harness(cwd: string) {
 			stop: (reason = "quit") => events.session_shutdown({ reason }, ctx),
 			tasks: (args: string) => tasks(args, ctx),
 			async dispatch(params: object) {
-				const value = await tools.subagent.execute("call", params, undefined, undefined, ctx);
+				const value = await tools.subagent.execute("call", "resume" in params ? params : { ...params, backend: "native" }, undefined, undefined, ctx);
 				return value.content[0].text.split(": ")[1] as string;
 			},
 			async status(params: object) { return (await tools.subagent_status.execute("status", params)).details; },
@@ -167,6 +167,7 @@ test("Herdr tasks bind before dispatch, retain results across reload and expose 
 		expect(await next.childDetails(id)).toHaveProperty("contextPercent", 17);
 		expect((await next.status({ id, taskIndex: 0 })).address).toBe("terminal:t10");
 		await until(() => labels.at(-1)?.includes('"action":"Idle"'));
+		expect(JSON.parse(labels.at(-1)!).children[0].task).toBe("verify again");
 		expect(calls).not.toContain("reclaim:t10");
 		expect(messages).toHaveLength(1);
 

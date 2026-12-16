@@ -17,7 +17,14 @@ beforeAll(async () => {
   writeFileSync(path.join(root, "agents", "one.md"), "---\nname: one\ndescription: test\n---\nPrompt\n");
   const { default: extension } = await import("../src/extension.ts");
   extension({
-    registerTool(value: any) { if (value.name === "subagent") tool = value; else if (value.name === "subagent_status") status = value; },
+    registerTool(value: any) {
+      if (value.name === "subagent_status") status = value;
+      // The fixture uses fake-pi.js to exercise the JSON transport.
+      if (value.name === "subagent") tool = {
+        ...value,
+        execute: (id: string, params: object, ...rest: any[]) => value.execute(id, { backend: "json", ...params }, ...rest),
+      };
+    },
     registerCommand() {},
     on(name: string, handler: Function) { handlers[name] = handler; },
     sendMessage() {},

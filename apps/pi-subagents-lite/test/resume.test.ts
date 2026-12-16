@@ -41,7 +41,7 @@ test("turn limits replace the worker once, preserving tool results and queued in
       sendMessage() {},
     } as any);
     shutdown = () => events.session_shutdown({});
-    const run = (params: object) => tools.subagent.execute("dispatch", params, undefined, undefined, { cwd: root, hasUI: true });
+    const run = (params: object) => tools.subagent.execute("dispatch", "resume" in params ? params : { ...params, backend: "json" }, undefined, undefined, { cwd: root, hasUI: true });
     const first = await run({ agent: "limited", task: "Collect evidence" });
     expect(first.details.results[0].status).toBe("completed");
     expect(first.content[0].text).toContain("Verified");

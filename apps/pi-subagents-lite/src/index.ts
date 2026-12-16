@@ -1,15 +1,14 @@
 /**
  * Subagent Tool - Delegate tasks to specialized agents
  *
- * Spawns a separate `pi` process for each new subagent,
- * giving it an isolated context window.
+ * Each SDK worker has an isolated Pi session in the current process.
  *
  * Supports three modes:
  *   - Single: { agent: "name", task: "..." }
  *   - Parallel: { tasks: [{ agent: "name", task: "..." }, ...] }
  *   - Chain: { chain: [{ agent: "name", task: "... {previous} ..." }, ...] }
  *
- * Uses a native Pi terminal for Herdr background work, otherwise JSON mode.
+ * Native Herdr terminals and standalone JSON processes are explicit opt-ins.
  */
 
 import { spawn } from "node:child_process";
@@ -35,6 +34,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { readMaxConcurrency } from "./model-config.ts";
 import { modelSettingsCommand } from "./model-settings.ts";
 import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
 import { createChildNotifications } from "./child-notifications.ts";
@@ -43,8 +43,11 @@ import { createBridge, type WorkerEvent } from "./native-bridge.ts";
 import { closeTerminal, launchTerminal } from "./native-terminal.ts";
 import { getPiInvocation } from "./pi-invocation.ts";
 import { childAction, createTasksView, herdrParent, short } from "./tasks-view.ts";
+import { runSdkWorker } from "./sdk-worker.ts";
 
-const MAX_CONCURRENCY = 16;
+const PROCESS_LIMIT = 16;
+const SDK_BATCH_LIMIT = 128;
+type Backend = "sdk" | "native" | "json";
 const SNAPSHOT_BUDGET = 8 * 1024 * 1024;
 const HISTORY_BUDGET = 16 * 1024 * 1024;
 const STDERR_LIMIT = 64 * 1024;
@@ -283,9 +286,14 @@ function getDisplayItems(messages: Message[]): DisplayItem[] {
 
 type OnUpdateCallback = (partial: AgentToolResult<SubagentDetails>) => void;
 
-type Checkpoint = { bytes: Buffer; agent: AgentConfig; cwd: string; model?: string; thinkingLevel?: ThinkingLevel };
+type Checkpoint = { backend: "sdk" | "json"; bytes: Buffer; agent: AgentConfig; cwd: string; model?: string; thinkingLevel?: ThinkingLevel };
+
+type Slots = { active: number; limit: number };
 
 interface DispatchDefaults {
+	backend: Backend;
+	batch?: Slots;
+	registry?: ExtensionContext["modelRegistry"];
 	previous?: Checkpoint;
 	worker?: NativeWorker;
 	save: (checkpoint: Checkpoint) => string | undefined;
@@ -336,6 +344,22 @@ function createUnstartedResult(
 	};
 }
 
+function recordMessage(result: SingleResult, message: Message) {
+	result.messages.push(message);
+	if (message.role !== "assistant") return;
+	const { usage } = message;
+	result.usage.turns++;
+	result.usage.input += usage.input;
+	result.usage.output += usage.output;
+	result.usage.cacheRead += usage.cacheRead;
+	result.usage.cacheWrite += usage.cacheWrite;
+	result.usage.cost += usage.cost.total;
+	result.usage.contextTokens = usage.totalTokens;
+	result.model ||= message.model;
+	result.stopReason = message.stopReason;
+	result.errorMessage = message.errorMessage;
+}
+
 async function runSingleAgentUnrestricted(
 	dispatchDefaults: DispatchDefaults,
 	resolvedAgent: ResolvedAgent,
@@ -366,24 +390,12 @@ async function runSingleAgentUnrestricted(
 	if (agent.maxTurns !== undefined && (!Number.isSafeInteger(agent.maxTurns) || agent.maxTurns < 1)) {
 		return createUnstartedResult(agentName, task, step, "failed", `Invalid maxTurns in ${agent.filePath}: expected a positive integer.`);
 	}
-	const args: string[] = ["--mode", "json", "-p"];
-	const inheritsDispatchConfig = !agent.model;
 	const model = agent.model ?? dispatchDefaults.model;
-	if (model) args.push("--model", model);
-	if (inheritsDispatchConfig && dispatchDefaults.thinkingLevel) {
-		args.push("--thinking", dispatchDefaults.thinkingLevel);
-	}
+	const thinkingLevel = agent.model ? undefined : dispatchDefaults.thinkingLevel;
 	if (agent.tools === null) {
 		return createUnstartedResult(agentName, task, step, "failed", `Invalid tools in ${agent.filePath}: expected a comma-separated string or a list of tool names.`);
 	}
-	if (agent.tools !== undefined) {
-		if (agent.tools.length) args.push("--tools", agent.tools.join(","));
-		else args.push("--no-tools");
-	}
 
-	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
-	const sessionFile = path.join(dir, "session.jsonl");
-	const marker = path.join(dir, "limit-hit");
 	const currentResult: SingleResult = {
 		agent: agentName,
 		agentSource: agent.source,
@@ -397,7 +409,6 @@ async function runSingleAgentUnrestricted(
 		step,
 	};
 
-	const inbox = openInbox(currentResult, dir);
 	const emitUpdate = () => {
 		onUpdate?.({
 			content: [{ type: "text", text: getFinalOutput(currentResult.messages) || "(running...)" }],
@@ -405,6 +416,49 @@ async function runSingleAgentUnrestricted(
 		});
 	};
 
+	if (dispatchDefaults.backend === "sdk") {
+		try {
+			emitUpdate();
+			const outcome = await runSdkWorker({
+				agent, cwd: effectiveCwd, model, task, signal,
+				thinkingLevel,
+				registry: dispatchDefaults.registry, previous: dispatchDefaults.previous?.bytes,
+				historyBudget: HISTORY_BUDGET,
+				onSteer: (send) => inboxes.set(currentResult, send),
+				onMessage(message, contextPercent) {
+					recordMessage(currentResult, message);
+					if (contextPercent !== undefined) currentResult.contextPercent = contextPercent;
+					emitUpdate();
+				},
+			});
+			currentResult.status = outcome.status;
+			currentResult.errorMessage = outcome.errorMessage ?? currentResult.errorMessage;
+			if (outcome.tooLarge) currentResult.resumeUnavailable = "too_large";
+			if (outcome.checkpoint && (outcome.status === "completed" || outcome.status === "partial")) {
+				currentResult.resumeId = dispatchDefaults.save({
+					backend: "sdk", bytes: outcome.checkpoint, agent, cwd: effectiveCwd, model, thinkingLevel: dispatchDefaults.thinkingLevel,
+				});
+				if (!currentResult.resumeId) currentResult.resumeUnavailable = "expired";
+			}
+		} catch (error) {
+			currentResult.status = signal?.aborted ? "aborted" : "failed";
+			currentResult.errorMessage = error instanceof Error ? error.message : String(error);
+		} finally {
+			inboxes.delete(currentResult);
+		}
+		return currentResult;
+	}
+
+	const args = ["--mode", "json", "-p"];
+	if (model) args.push("--model", model);
+	if (thinkingLevel) args.push("--thinking", thinkingLevel);
+	if (agent.tools?.length) args.push("--tools", agent.tools.join(","));
+	else if (agent.tools) args.push("--no-tools");
+
+	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "pi-subagent-"));
+	const sessionFile = path.join(dir, "session.jsonl");
+	const marker = path.join(dir, "limit-hit");
+	const inbox = openInbox(currentResult, dir);
 	try {
 		if (dispatchDefaults.previous) await fs.promises.writeFile(sessionFile, dispatchDefaults.previous.bytes, { mode: 0o600 });
 		args.push("--session", sessionFile, "--session-dir", dir, "-e", fileURLToPath(new URL("./turn-limit.ts", import.meta.url)));
@@ -469,18 +523,8 @@ async function runSingleAgentUnrestricted(
 						(p.type === "toolCall" && (typeof p.name !== "string" || !p.arguments || typeof p.arguments !== "object"))) ||
 						![u?.input, u?.output, u?.cacheRead, u?.cacheWrite, u?.totalTokens, u?.cost?.total].every(Number.isFinite) ||
 						(message.errorMessage !== undefined && typeof message.errorMessage !== "string")) return malformed();
-					currentResult.usage.turns++;
-					currentResult.usage.input += message.usage.input;
-					currentResult.usage.output += message.usage.output;
-					currentResult.usage.cacheRead += message.usage.cacheRead;
-					currentResult.usage.cacheWrite += message.usage.cacheWrite;
-					currentResult.usage.cost += message.usage.cost.total;
-					currentResult.usage.contextTokens = message.usage.totalTokens;
-					if (!currentResult.model) currentResult.model = message.model;
-					currentResult.stopReason = message.stopReason;
-					currentResult.errorMessage = message.errorMessage;
 				}
-				currentResult.messages.push(message);
+				recordMessage(currentResult, message);
 				if (!hasFailure) {
 					try {
 						emitUpdate();
@@ -637,7 +681,7 @@ async function runSingleAgentUnrestricted(
 			if (fs.statSync(sessionFile).size > HISTORY_BUDGET) currentResult.resumeUnavailable = "too_large";
 			else {
 				currentResult.resumeId = dispatchDefaults.save({
-					bytes: await fs.promises.readFile(sessionFile), agent, cwd: effectiveCwd, model, thinkingLevel: dispatchDefaults.thinkingLevel,
+					backend: "json", bytes: await fs.promises.readFile(sessionFile), agent, cwd: effectiveCwd, model, thinkingLevel: dispatchDefaults.thinkingLevel,
 				});
 				if (!currentResult.resumeId) currentResult.resumeUnavailable = "expired";
 			}
@@ -668,11 +712,18 @@ const AgentScopeSchema = Type.Enum(["user", "project", "both"], {
 });
 
 const SubagentParams = Type.Object({
-	resume: Type.Optional(Type.String({ description: "Continue a live Herdr worker or saved JSON child with resumeId + task; same role and working directory." })),
+	backend: Type.Optional(Type.Enum(["sdk", "native", "json"], {
+		type: "string", description: "Default sdk uses createAgentSession. Request native only for an interactive Herdr terminal, json for process isolation. Omit on resume.",
+	})),
+	resume: Type.Optional(Type.String({ description: "Continue a live Herdr worker or saved SDK or JSON child with resumeId + task; same role and working directory." })),
 	background: Type.Optional(Type.Boolean({ description: "Omit for normal dispatch (background in TUI/RPC). Set false only when the user explicitly requests synchronous execution." })),
 	agent: Type.Optional(Type.String({ description: "Name of the agent to invoke (for single mode)" })),
 	task: Type.Optional(Type.String({ description: "Task to delegate (for single mode)" })),
 	tasks: Type.Optional(Type.Array(TaskItem, { description: "Array of {agent, task} for parallel execution" })),
+	concurrency: Type.Optional(Type.Integer({
+		minimum: 1, maximum: SDK_BATCH_LIMIT,
+		description: "SDK tasks only. Choose a lower parallelism for this batch if necessary. Omit to run all independent tasks within the shared limit.",
+	})),
 	chain: Type.Optional(Type.Array(ChainItem, { description: "Array of {agent, task} for sequential execution" })),
 	agentScope: Type.Optional(AgentScopeSchema),
 	confirmProjectAgents: Type.Optional(
@@ -688,7 +739,7 @@ type NativeDispatch = {
 	replyTimeoutMs?: number;
 };
 
-type NativeWorker = Omit<Checkpoint, "bytes"> & {
+type NativeWorker = Omit<Checkpoint, "bytes" | "backend"> & {
 	id: string;
 	parent: string;
 	terminal: string;
@@ -897,43 +948,53 @@ async function runNativeAgent(
 }
 
 function createRuntime(native: NativeDispatch) {
+	const maxConcurrency = readMaxConcurrency(SDK_BATCH_LIMIT);
+	const processes: Slots = { active: 0, limit: PROCESS_LIMIT };
 	let active = 0;
-	const queue: Array<() => void> = [];
-	const release = () => {
-		const next = queue.shift();
-		if (next) next();
-		else active--;
+	const queue: Array<{ slots: Slots; ready: () => void }> = [];
+	const available = (slots: Slots) => active < maxConcurrency && slots.active < slots.limit;
+	const release = (slots: Slots) => {
+		active--;
+		slots.active--;
+		// A full batch must not block other batches with spare capacity.
+		const index = queue.findIndex(waiter => available(waiter.slots));
+		if (index !== -1) queue.splice(index, 1)[0].ready();
 	};
 
 	const runSingleAgent = async (parent: string | undefined, ...args: Parameters<typeof runSingleAgentUnrestricted>): Promise<SingleResult> => {
 		const signal = args[5];
+		const slots = args[0].batch ?? processes;
 		let acquired = false;
-		if (active >= MAX_CONCURRENCY && !signal?.aborted) {
+		const acquire = () => {
+			active++;
+			slots.active++;
+			acquired = true;
+		};
+		if (!signal?.aborted && available(slots)) acquire();
+		else if (!signal?.aborted) {
 			await new Promise<void>((resolve) => {
 				const ready = () => {
-					acquired = true;
+					acquire();
 					signal?.removeEventListener("abort", cancel);
 					resolve();
 				};
+				const waiter = { slots, ready };
 				const cancel = () => {
-					const index = queue.indexOf(ready);
+					const index = queue.indexOf(waiter);
 					if (index !== -1) queue.splice(index, 1);
 					resolve();
 				};
-				queue.push(ready);
+				queue.push(waiter);
 				signal?.addEventListener("abort", cancel, { once: true });
 			});
-		} else if (!signal?.aborted) {
-			active++;
-			acquired = true;
 		}
 		if (signal?.aborted) {
-			if (acquired) release();
+			if (acquired) release(slots);
 			return createUnstartedResult(args[2], args[3], args[4], "skipped", "Canceled before starting");
 		}
 		try {
 			const [defaults, { agent }] = args;
-			// Checkpoints and hard turn budgets belong to the JSON transport.
+			// Native sessions keep their own terminal. SDK and JSON workers use checkpoints.
 			const generation = sessionGeneration;
 			const result = parent && agent && !defaults.previous && agent.maxTurns === undefined && agent.tools !== null
 				? await runNativeAgent(native, sessions, parent, ...args)
@@ -944,7 +1005,7 @@ function createRuntime(native: NativeDispatch) {
 			}
 			return result;
 		} finally {
-			release();
+			release(slots);
 		}
 	};
 
@@ -1063,6 +1124,7 @@ function createRuntime(native: NativeDispatch) {
 		scheduleNotifications();
 	}
 	return {
+		maxConcurrency,
 		jobs, snapshots, checkpoints, sessions, hasResume, tasksView, runSingleAgent, saveCheckpoint, refreshResume, resumeInfo,
 		clearJob, retainFinished, conclusion, concise, childNotifications, enqueueNotification,
 		get generation() { return sessionGeneration; },
@@ -1126,8 +1188,13 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		const manager = ctx.sessionManager;
 		session = manager && { manager, id: manager.getSessionId() };
 		const previous = manager && takeHandoff(manager);
-		if (previous?.runtime.sessions && event.reason === "reload" && previous.id === session?.id) runtime = previous.runtime;
-		else if (previous) await previous.runtime.close();
+		if (previous) {
+			// Keep pre-upgrade workers reachable. An empty legacy dispatcher can be replaced immediately.
+			const old = previous.runtime;
+			if (old.sessions && event.reason === "reload" && previous.id === session?.id &&
+				(old.maxConcurrency || old.jobs.size || old.checkpoints.size)) runtime = old;
+			else await old.close();
+		}
 		runtime.attach(pi, ctx, native);
 	});
 	pi.on("session_shutdown", async (event) => {
@@ -1260,7 +1327,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 				}
 				const newest = [...jobs].reverse();
 				const visible = [
-					...newest.filter(([, job]) => job.status === "running").slice(0, MAX_CONCURRENCY),
+					...newest.filter(([, job]) => job.status === "running").slice(0, 16),
 					...newest.filter(([, job]) => job.status !== "running").slice(0, 5),
 				];
 				const summary: unknown[] = visible.map(([id, job]) => ({ id, status: job.status, conclusion: conclusion(job) }));
@@ -1308,12 +1375,14 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 		name: "subagent",
 		label: "Subagent",
 		description: [
-			"Delegate tasks to specialized subagents with isolated context.",
+			"Delegate tasks to isolated Pi SDK sessions (createAgentSession) by default.",
 			"Modes: single (agent + task), parallel (tasks array), chain (sequential with {previous} placeholder).",
 			`Default agent scope is "user" (from ${path.join(getAgentDir(), "agents")}).`,
 			`To enable project-local agents in ${CONFIG_DIR_NAME}/agents, set agentScope: "both" (or "project").`,
 		].join(" "),
 		promptGuidelines: [
+			"Use the default SDK backend for new subagents. Choose native or json only on explicit request.",
+			`Choose the number of SDK tasks and their concurrency yourself. The session shares up to ${runtime.maxConcurrency} slots. Parallelize independent work, limit heavy or rate-limited batches, and serialize conflicting writes.`,
 			"Dispatch subagents in the background unless the user explicitly requests synchronous execution. After dispatch, briefly acknowledge and end your turn. Do not poll or wait: each child notifies you automatically.",
 		],
 		parameters: SubagentParams,
@@ -1338,13 +1407,20 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 				if (worker && (!worker.connected || worker.parent !== herdrParent(ctx.mode))) return invalidResume("Pi worker is disconnected.");
 				if (worker?.manual) return invalidResume("Pi worker is under manual control. Use /release in its terminal.");
 				if (worker?.handle) return invalidResume("Pi worker is busy.");
-				if (typeof params.task !== "string" || !params.task.trim() || params.agent !== undefined || params.agentScope !== undefined || params.cwd !== undefined || params.chain !== undefined || params.tasks !== undefined) {
+				if (params.backend !== undefined || typeof params.task !== "string" || !params.task.trim() || params.agent !== undefined || params.agentScope !== undefined || params.cwd !== undefined || params.chain !== undefined || params.tasks !== undefined) {
 					return invalidResume("Resume requires a task and cannot change agent, scope, cwd, or dispatch mode.");
 				}
 				params = { ...params, agent: previous.agent.name, agentScope: previous.agent.source === "project" ? "project" : "user" };
 			}
 			const agentScope: AgentScope = params.agentScope ?? "user";
+			const backend: Backend = worker ? "native" : checkpoint ? checkpoint.backend ?? "json" : params.backend ?? "sdk";
+			if (backend === "sdk" && !current.maxConcurrency && !checkpoint) return {
+				content: [{ type: "text", text: "This Pi session still owns pre-upgrade workers. Start a fresh Pi session for SDK tasks." }],
+				details: { mode: "single", results: [], isError: true },
+			};
 			const dispatchDefaults: DispatchDefaults = {
+				backend, registry: backend === "sdk" ? ctx.modelRegistry : undefined,
+				batch: backend === "sdk" ? { active: 0, limit: params.concurrency ?? current.maxConcurrency } : undefined,
 				worker, previous: checkpoint, save: (checkpoint) => generation === current.generation ? saveCheckpoint(checkpoint) : undefined,
 				model: previous?.model ?? (ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined),
 				thinkingLevel: previous ? previous.thinkingLevel : ctx.thinkingLevel,
@@ -1371,7 +1447,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 					isError: forceError || results.some(isFailedResult),
 				});
 
-			if (invalidItems || modeCount !== 1 || (hasSingle && (typeof params.agent !== "string" || typeof params.task !== "string")) || (!hasSingle && (params.agent !== undefined || params.task !== undefined)) || (params.cwd !== undefined && typeof params.cwd !== "string")) {
+			if (!["sdk", "native", "json"].includes(backend) || invalidItems || modeCount !== 1 || (hasSingle && (typeof params.agent !== "string" || typeof params.task !== "string")) || (!hasSingle && (params.agent !== undefined || params.task !== undefined)) || (params.cwd !== undefined && typeof params.cwd !== "string")) {
 				const available = agents.map((a) => `${a.name} (${a.source})`).join(", ") || "none";
 				return {
 					content: [
@@ -1381,6 +1457,14 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 						},
 					],
 					details: makeDetails("single", true)([]),
+				};
+			}
+
+			if (params.concurrency !== undefined && (backend !== "sdk" || !hasTasks ||
+				!Number.isSafeInteger(params.concurrency) || params.concurrency < 1 || params.concurrency > SDK_BATCH_LIMIT)) {
+				return {
+					content: [{ type: "text", text: `concurrency requires SDK tasks and an integer from 1 to ${SDK_BATCH_LIMIT}.` }],
+					details: makeDetails("parallel", true)([]),
 				};
 			}
 
@@ -1434,15 +1518,26 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 
 			if (binding !== bindingVersion) return { content: [{ type: "text", text: "Canceled: session ended before dispatch." }], details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single", true)([]) };
 
-			if (params.tasks && params.tasks.length > MAX_CONCURRENCY) {
+			const batchLimit = backend === "sdk" ? SDK_BATCH_LIMIT : PROCESS_LIMIT;
+			if (params.tasks && params.tasks.length > batchLimit) {
 				return {
-					content: [{ type: "text", text: `Too many parallel tasks (${params.tasks.length}). Max is ${MAX_CONCURRENCY}.` }],
+					content: [{ type: "text", text: `Too many parallel tasks (${params.tasks.length}). Max is ${batchLimit}.` }],
 					details: makeDetails("parallel", true)([]),
 				};
 			}
 
 			const background = params.background ?? (ctx.mode === "tui" || ctx.mode === "rpc");
-			const parent = worker?.parent ?? (background ? herdrParent(ctx.mode) : undefined);
+			const parent = worker?.parent ?? (backend === "native" && background ? herdrParent(ctx.mode) : undefined);
+			if (backend === "native" && (!parent || [...resolvedChain, ...resolvedTasks, resolvedSingle].some(item => item?.agent?.maxTurns !== undefined))) {
+				return { content: [{ type: "text", text: "Native workers require a Herdr TUI background task without maxTurns. Use sdk instead." }],
+					details: makeDetails(hasChain ? "chain" : hasTasks ? "parallel" : "single", true)([]) };
+			}
+			const items = hasChain ? params.chain! : hasTasks ? params.tasks! : [{ agent: params.agent!, task: params.task! }];
+			const controls = backend === "sdk" ? items.map(() => ({ id: randomUUID(), controller: new AbortController() })) : undefined;
+			const childSignal = (index: number, signal?: AbortSignal) => {
+				const local = controls?.[index].controller.signal;
+				return signal && local ? AbortSignal.any([signal, local]) : local ?? signal;
+			};
 			const run = async (signal: AbortSignal | undefined, onUpdate: OnUpdateCallback | undefined): Promise<AgentToolResult<SubagentDetails>> => {
 				if (params.chain && params.chain.length > 0) {
 					const results: SingleResult[] = [];
@@ -1473,7 +1568,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 							step.agent,
 							taskWithContext,
 							i + 1,
-							signal,
+							childSignal(i, signal),
 							chainUpdate,
 							makeDetails("chain"),
 						);
@@ -1555,7 +1650,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 							task.agent,
 							task.task,
 							undefined,
-							batchSignal,
+							childSignal(index, batchSignal),
 							// Per-task update callback
 							(partial) => {
 								if (partial.details?.results[0]) {
@@ -1602,7 +1697,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 						params.agent,
 						params.task,
 						undefined,
-						signal,
+						childSignal(0, signal),
 						onUpdate,
 						makeDetails("single"),
 					);
@@ -1638,9 +1733,8 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 
 			if (!background) {
 				const id = randomUUID();
-				const items = hasChain ? params.chain! : hasTasks ? params.tasks! : [{ agent: params.agent!, task: params.task! }];
 				const children = items.map((item, i) => createUnstartedResult(item.agent, item.task, hasChain ? i + 1 : undefined, "pending"));
-				tasksView.update(id, children);
+				tasksView.update(id, children, controls);
 				try {
 					const result = await run(signal, (partial) => {
 						partial.details?.results.forEach((child, i) => { children[i] = child; });
@@ -1661,7 +1755,6 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 			if (signal?.aborted) return { content: [{ type: "text", text: "Canceled before dispatch." }], details: makeDetails("single", true)([]) };
 			const id = randomUUID();
 			const mode = hasChain ? "chain" : hasTasks ? "parallel" : "single";
-			const items = hasChain ? params.chain! : hasTasks ? params.tasks! : [{ agent: params.agent!, task: params.task! }];
 			const job = {
 				controller: new AbortController(),
 				status: "running" as JobStatus,
@@ -1670,7 +1763,7 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 				completion: undefined as Promise<void> | undefined,
 			};
 			jobs.set(id, job);
-			tasksView.update(id, job.details.results);
+			tasksView.update(id, job.details.results, controls);
 			const publishJob = () => {
 				tasksView.update(id, job.details.results);
 				job.details.results.forEach((child, i) => childNotifications.observe(id, i, child));
@@ -1734,9 +1827,11 @@ export default function (pi: ExtensionAPI, native: NativeDispatch = { createBrid
 				return new Text(text, 0, 0);
 			}
 			if (args.tasks && args.tasks.length > 0) {
+				const limit = args.backend && args.backend !== "sdk" ? PROCESS_LIMIT : args.concurrency ?? SDK_BATCH_LIMIT;
+				const concurrent = Math.min(args.tasks.length, limit, runtime.maxConcurrency ?? limit);
 				let text =
 					theme.fg("toolTitle", theme.bold("subagent ")) +
-					theme.fg("accent", `parallel (${args.tasks.length} tasks)`) +
+					theme.fg("accent", `parallel (${args.tasks.length} tasks, up to ${concurrent} at once)`) +
 					theme.fg("muted", ` [${scope}]`);
 				for (const t of args.tasks.slice(0, 3)) {
 					const preview = t.task.length > 40 ? `${t.task.slice(0, 40)}...` : t.task;
