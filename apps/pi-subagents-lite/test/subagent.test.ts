@@ -147,12 +147,13 @@ test("central models override chosen agents and fall back safely", async () => {
     const cwd = path.join(root, "models-project");
     const find = (scope: "user" | "both" | "project") => discoverAgents(cwd, scope).agents.find((a) => a.name === "configured");
     expect(find("user")?.model).toBe("front/model");
-    writeFileSync(config, JSON.stringify({ models: { configured: "central/model", worker: "central/worker" } }));
+    writeFileSync(config, JSON.stringify({ models: { configured: "central/model", worker: "central/worker:low" }, thinkingLevels: { worker: "high" } }));
     for (const scope of ["user", "both", "project"] as const) expect(find(scope)?.model).toBe("central/model");
     expect(discoverAgents(cwd, "user").agents.find((a) => a.name === "worker")?.model).toBe("central/worker");
     const worker = await tool.execute("worker-model", { agent: "worker", task: "ARGV" }, undefined, undefined, ctx);
     const argv: string[] = JSON.parse(worker.content[0].text);
     expect(argv[argv.indexOf("--model") + 1]).toBe("central/worker");
+    expect(argv[argv.indexOf("--thinking") + 1]).toBe("high");
     const result = await tool.execute("model", { agent: "configured", task: "hello" }, undefined, undefined, ctx);
     expect(result.details.results[0].model).toBe("central/model");
     writeFileSync(config, "invalid json");

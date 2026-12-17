@@ -25,6 +25,10 @@ async function fixture(run: (value: ReturnType<typeof harness>) => Promise<void>
 	try {
 		mkdirSync(join(root, "agents"));
 		writeFileSync(join(root, "agents", "native.md"), "---\nname: native\ndescription: fixture\ntools: [read]\n---\nRole prompt.");
+		writeFileSync(join(root, "subagents.json"), JSON.stringify({
+			models: { native: "fixture/mock:low" },
+			thinkingLevels: { native: "medium" },
+		}));
 		await run(h);
 	} finally {
 		await h.close();
@@ -70,7 +74,7 @@ function harness(cwd: string) {
 		},
 		async launchTerminal(options) {
 			calls.push(`launch:${options.dir}`);
-			expect(options).toMatchObject({ parent: "t7", cwd, model: "fixture/mock", thinkingLevel: "high",
+			expect(options).toMatchObject({ parent: "t7", cwd, model: "fixture/mock", thinkingLevel: "medium",
 				agent: { name: "native", systemPrompt: "Role prompt.", tools: ["read"] } });
 			return workers[Number(options.dir.split("-")[1])].terminal;
 		},

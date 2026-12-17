@@ -4,6 +4,9 @@
   "workspaces": {
     "": {
       "name": "pi-subagents-lite",
+      "dependencies": {
+        "proper-lockfile": "^4.1.2",
+      },
       "peerDependencies": {
         "@earendil-works/pi-agent-core": "*",
         "@earendil-works/pi-ai": "*",

@@ -22,13 +22,19 @@ All roles run without a turn limit by default. Set `maxTurns` in role frontmatte
 
 To continue a completed or partial **SDK or JSON child**, pass `{ "resume": "<resumeId>", "task": "Verify the proposed change", "background": true }` to `subagent`. Foreground results include the ID; for background work inspect the job or subtask with `subagent_status`. The job ID is not a resume ID. Each continuation starts from the saved Pi transcript (including tool results), retains the original role, working directory and model, and receives a fresh turn budget. It does not automatically restart a stopped chain. Checkpoints are immutable and local to the parent session: old IDs can be reused until cleared, evicted, or the session ends. At most 128 checkpoints / 16 MiB total are retained; results report `resumeUnavailable: "too_large"` for oversized transcripts and `"expired"` after checkpoint eviction, rather than offering a stale ID. A frozen result page referencing an evicted checkpoint must be restarted at offset zero. JSON worker session files live in private temporary directories and are removed on normal exit.
 
-Use `/subagents` to choose a role and model in the TUI. The default `local` scope saves to `<cwd>/.pi/subagents.json`; `/subagents global` edits user defaults. Local overrides global. Reset removes only the selected override. Changes apply to new tasks.
+Use `/subagents` to select a role, then its model and thinking level. Finish or cancel each edit to return to the role list. Press Esc there to save all completed edits and exit. The default `local` scope saves to `<cwd>/.pi/subagents.json`; `/subagents global` edits user defaults. Local overrides global. Reset removes only the selected override. Changes apply to new tasks.
 
-Set per-agent models in `~/.pi/agent/subagents.json` (or `$PI_CODING_AGENT_DIR/subagents.json`):
+Set per-agent models and thinking levels in `~/.pi/agent/subagents.json` (or `$PI_CODING_AGENT_DIR/subagents.json`):
 
 ```json
-{ "maxConcurrency": 128, "models": { "scout": "provider/model-id" } }
+{
+  "maxConcurrency": 128,
+  "models": { "scout": "provider/model-id" },
+  "thinkingLevels": { "scout": "low", "worker": "medium", "reviewer": "high" }
+}
 ```
+
+Without a thinking override, roles inheriting the main model also inherit its thinking level. Roles with their own model use its `:level` suffix or Pi defaults. An explicit thinking level takes precedence over the suffix.
 
 The central setting overrides the chosen agent's frontmatter model; otherwise its frontmatter model applies, then the main session model is inherited. Built-in defaults specify no model. Missing or malformed configuration is ignored; an unrecognized model name is passed to Pi and may cause the agent run to fail.
 

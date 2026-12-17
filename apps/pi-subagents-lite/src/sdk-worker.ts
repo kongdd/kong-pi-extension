@@ -12,7 +12,7 @@ import {
 	SessionManager,
 	SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import type { AgentConfig } from "./agents.ts";
+import { type AgentConfig, resolveAgentThinking } from "./agents.ts";
 import { instructionType } from "./instructions.ts";
 
 export interface SdkWorkerOptions {
@@ -94,7 +94,7 @@ export async function runSdkWorker(options: SdkWorkerOptions): Promise<SdkOutcom
 			authPath: join(agentDir, "auth.json"), modelsPath: join(agentDir, "models.json"), allowModelNetwork: false,
 		});
 		if (!modelRuntime) throw new Error("Pi model registry does not expose its runtime");
-		const thinking = agent.model ? undefined : options.thinkingLevel;
+		const thinking = resolveAgentThinking(agent, options.thinkingLevel);
 		const model = resolveCliModel({ cliModel: agent.model ?? options.model, cliThinking: thinking, modelRuntime });
 		if (model.error) throw new Error(model.error);
 		const sessionManager = restore(cwd, options.previous);

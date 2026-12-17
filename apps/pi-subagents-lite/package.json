@@ -12,6 +12,9 @@
   "pi": {
     "extensions": ["./src/extension.ts"]
   },
+  "dependencies": {
+    "proper-lockfile": "^4.1.2"
+  },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-agent-core": "*",

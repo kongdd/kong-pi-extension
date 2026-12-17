@@ -36,7 +36,7 @@ import { Container, Markdown, Spacer, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { readMaxConcurrency } from "./model-config.ts";
 import { modelSettingsCommand } from "./model-settings.ts";
-import { type AgentConfig, type AgentScope, discoverAgents } from "./agents.ts";
+import { type AgentConfig, type AgentScope, discoverAgents, resolveAgentThinking } from "./agents.ts";
 import { createChildNotifications } from "./child-notifications.ts";
 import { inboxes, instructionType, openInbox } from "./instructions.ts";
 import { createBridge, type WorkerEvent } from "./native-bridge.ts";
@@ -391,7 +391,7 @@ async function runSingleAgentUnrestricted(
 		return createUnstartedResult(agentName, task, step, "failed", `Invalid maxTurns in ${agent.filePath}: expected a positive integer.`);
 	}
 	const model = agent.model ?? dispatchDefaults.model;
-	const thinkingLevel = agent.model ? undefined : dispatchDefaults.thinkingLevel;
+	const thinkingLevel = resolveAgentThinking(agent, dispatchDefaults.thinkingLevel);
 	if (agent.tools === null) {
 		return createUnstartedResult(agentName, task, step, "failed", `Invalid tools in ${agent.filePath}: expected a comma-separated string or a list of tool names.`);
 	}
@@ -757,7 +757,7 @@ function nativeSessions(forget: (terminal: string) => void, warn: (message: stri
 	async function launch(native: NativeDispatch, parent: string, agent: AgentConfig, cwd: string,
 		defaults: DispatchDefaults, signal?: AbortSignal) {
 		const model = agent.model ?? defaults.model;
-		const thinkingLevel = agent.model ? undefined : defaults.thinkingLevel;
+		const thinkingLevel = resolveAgentThinking(agent, defaults.thinkingLevel);
 		const id = randomUUID();
 		let timer: ReturnType<typeof setTimeout> | undefined;
 		let closing: Promise<void> | undefined;

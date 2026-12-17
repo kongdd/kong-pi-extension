@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONFIG_DIR_NAME, getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
-import { modelConfigPath, readRoleModels, roleOverride, type RoleModels } from "./model-config.ts";
+import { mergeSettings, modelConfigPath, readRoleSettings, roleOverride, thinkingLevels, type RoleSettings } from "./model-config.ts";
 
 export type AgentScope = "user" | "project" | "both";
 
@@ -15,6 +15,7 @@ export interface AgentConfig {
 	description: string;
 	tools?: string[] | null; // undefined: inherit; []: disable; null: invalid configuration
 	model?: string;
+	thinkingLevel?: (typeof thinkingLevels)[number];
 	maxTurns?: number;
 	systemPrompt: string;
 	source: "builtin" | "user" | "project";
@@ -127,12 +128,12 @@ function findNearestProjectAgentsDir(cwd: string): string | null {
 	}
 }
 
-function loadRoleModels(cwd?: string): RoleModels {
+function loadSettings(cwd?: string): RoleSettings {
 	try {
-		return readRoleModels(modelConfigPath(cwd));
+		return readRoleSettings(modelConfigPath(cwd));
 	} catch {
-		// Invalid configuration leaves agent models unchanged.
-		return {};
+		// Invalid configuration leaves role defaults unchanged.
+		return { models: {}, thinkingLevels: {} };
 	}
 }
 
@@ -140,11 +141,16 @@ export function modelReference(model: { provider: string; id: string }): string 
 	return `${model.provider}/${model.id}`;
 }
 
-export function resolveAgentModel(agent: AgentConfig, inherited?: string): string | undefined {
-	return agent.model ?? inherited;
+export function splitModel(model?: string) {
+	const level = thinkingLevels.find((item) => model?.endsWith(`:${item}`));
+	return { model: level ? model?.slice(0, -level.length - 1) : model, level };
 }
 
-export function discoverAgents(cwd: string, scope: AgentScope, models = { ...loadRoleModels(), ...loadRoleModels(cwd) }): AgentDiscoveryResult {
+export function resolveAgentThinking(agent: AgentConfig, inherited?: AgentConfig["thinkingLevel"]) {
+	return agent.thinkingLevel ?? (agent.model ? undefined : inherited);
+}
+
+export function discoverAgents(cwd: string, scope: AgentScope, settings = mergeSettings(loadSettings(), loadSettings(cwd))): AgentDiscoveryResult {
 	const userDir = path.join(getAgentDir(), "agents");
 	const projectAgentsDir = findNearestProjectAgentsDir(cwd);
 
@@ -158,8 +164,14 @@ export function discoverAgents(cwd: string, scope: AgentScope, models = { ...loa
 	for (const agent of [...builtinAgents, ...userAgents, ...projectAgents]) agentMap.set(agent.name, agent);
 
 	for (const agent of agentMap.values()) {
-		const model = roleOverride(models, agent.name);
+		const model = roleOverride(settings.models, agent.name);
 		if (typeof model === "string" && model.trim()) agent.model = model;
+		const level = roleOverride(settings.thinkingLevels, agent.name);
+		const thinking = thinkingLevels.find((item) => item === level);
+		if (!thinking) continue;
+		agent.thinkingLevel = thinking;
+		// Pi treats a :level suffix as part of the model ID when --thinking is set.
+		agent.model = splitModel(agent.model).model;
 	}
 
 	return { agents: Array.from(agentMap.values()), projectAgentsDir };

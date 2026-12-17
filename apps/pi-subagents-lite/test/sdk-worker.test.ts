@@ -68,6 +68,18 @@ test("SDK sessions share only the model runtime and isolate 128 concurrent roles
 	expect(process.env.PI_LITE_WORKER).toBe(env);
 }, 15000);
 
+test("SDK uses the role thinking level even with an explicit model", async () => {
+	const { fake, options } = await fixture();
+	options.agent = { ...options.agent, model: "offline/test", thinkingLevel: "low" };
+	let level;
+	fake.setResponses([(_, opts) => {
+		level = opts?.reasoning;
+		return fauxAssistantMessage("OK");
+	}]);
+	await runSdkWorker(options);
+	expect(level).toBe("low");
+});
+
 test("SDK preserves role, model suffix, tools and history across turn limits and concurrent resumes", async () => {
 	const { fake, options, cwd, messages } = await fixture();
 	writeFileSync(join(cwd, "evidence.txt"), "Evidence-936");
