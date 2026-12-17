@@ -7,6 +7,12 @@
 - 报告写作：遵循学术论文规范，细节充分；逻辑严谨，语言凝练。遵循总分的结构，第一句话先概括；然后再分点阐述。
 - 语言表达：文字应符合中文表述习惯、书面表达，语言凝练，不要生硬的英文翻译
 
+## AI 军团
+
+- `/Volumes/SSD/GitHub/ssd/herdr-plugins/herdr-gitui` 负责用户界面（UI）。
+- `pi-subagents` 负责核心逻辑和命令行接口（CLI）。
+- 两个项目均可通过 Codebase MCP 检索。维护时须同时检查两端，涉及接口变更时同步修改并联调验证。
+
 ## Rules · Pi 子代理
 
 - 新的 Pi 子代理默认通过 `pi-subagents-lite` 的 `createAgentSession()` 启动。调用 `subagent` 时省略 `backend` 或指定 `"sdk"`，每个任务使用独立会话、工具和上下文，共享主进程的模型运行时。

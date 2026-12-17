@@ -47,3 +47,4 @@ skill-manager
 apps/pi-review/**/node_modules/
 *.sha256
 
+.pi/
