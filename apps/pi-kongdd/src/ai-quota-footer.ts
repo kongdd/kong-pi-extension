@@ -30,7 +30,9 @@ function quotaCell(report: string, provider: string): string | undefined {
   const cells: string[] = [];
   let codex5h: string | undefined;
   let duration = "";
-  for (const line of report.split("\n")) {
+  for (const row of report.split("\n")) {
+    // The progress bar shares its ANSI color with the percentage.
+    const line = row.replace(/[█░]+\s+(?=\d+%)/, "");
     const plain = line.replace(/\x1b\[[0-9;]*m/g, "");
     if (plain && !/^\s/.test(plain)) {
       if (cells.length) break;
@@ -42,7 +44,7 @@ function quotaCell(report: string, provider: string): string | undefined {
           : name.startsWith(provider === "github-copilot" ? "gh-copilot" : provider);
     } else if (selected && provider === "deepseek" && /^\s+bal\s/.test(plain)) {
       return line.replace(/^\s+bal\s+/, "").trim() || undefined;
-    } else if (selected && provider !== "deepseek" && /^\s+(?:5h|wk|mo)\s/.test(plain)) {
+    } else if (selected && provider !== "deepseek" && /^\s+(?:5h|wk|1w|mo|1mo)\s/.test(plain)) {
       const match = line.match(/((?:\x1b\[[0-9;]*m)?\s*\d+%(?:\x1b\[[0-9;]*m)?)\s+(.+)$/);
       if (!match) continue;
       // Equal rounded values alone cannot rule out a real five-hour window.
@@ -50,7 +52,8 @@ function quotaCell(report: string, provider: string): string | undefined {
         const [window, ...values] = plain.trim().split(/\s+/);
         const quota = values.join(" ");
         if (window === "5h") codex5h = quota;
-        if (window === "wk" && quota === codex5h && exceedsFiveHours(quota)) cells.pop();
+        const weekly = window === "wk" || window === "1w";
+        if (weekly && quota === codex5h && exceedsFiveHours(quota)) cells.pop();
       }
       cells.push(match[1]!.replace(/ /g, ""));
       if (!duration) {

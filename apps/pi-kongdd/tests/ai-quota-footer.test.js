@@ -33,6 +33,16 @@ test("shows the selected Codex quota and preserves its colors", async () => {
   assert.deepEqual(statuses.at(-1), ["ai-quota", "openai \x1b[32m42%\x1b[0m/80% ↻ 3d 2h"]);
 });
 
+test("keeps the bar color and reads 1w as the weekly window", async () => {
+  const quota = "\x1b[32m█░░░░░░░░░ 14%\x1b[0m";
+  const stdout = `Codex\n  5h  ${quota}  4h\n  1w  ${quota}  6d\n`;
+  const { handlers, statuses, ctx } = setup(async () => ({ code: 0, stdout }));
+  handlers.session_start({}, ctx);
+  await settled();
+  const cell = "\x1b[32m14%\x1b[0m";
+  assert.deepEqual(statuses.at(-1), ["ai-quota", `openai ${cell}/${cell} ↻ 4h`]);
+});
+
 test("shows a repeated Codex weekly quota once without merging distinct reset times", async () => {
   const wk = "  wk  \x1b[32m 0%\x1b[0m  6d 19h 12m\n";
   for (const [short, expected] of [
