@@ -44,7 +44,7 @@ function quotaCell(report: string, provider: string): string | undefined {
           : name.startsWith(provider === "github-copilot" ? "gh-copilot" : provider);
     } else if (selected && provider === "deepseek" && /^\s+bal\s/.test(plain)) {
       return line.replace(/^\s+bal\s+/, "").trim() || undefined;
-    } else if (selected && provider !== "deepseek" && /^\s+(?:5h|wk|1w|mo|1mo)\s/.test(plain)) {
+    } else if (selected && provider !== "deepseek" && /^\s+(?:5h|wk|1w|mo|1mo|1m)\s/.test(plain)) {
       const match = line.match(/((?:\x1b\[[0-9;]*m)?\s*\d+%(?:\x1b\[[0-9;]*m)?)\s+(.+)$/);
       if (!match) continue;
       // Equal rounded values alone cannot rule out a real five-hour window.
